@@ -275,6 +275,9 @@ Opt-in tasks; nothing changes unless an analysis lists them
   used as a data-channel index, mislabelling bits whose dataorganization rows are not in
   codebook order. The single-job path (`chromatic_from_fragments: false`) now shares the
   fragments' measurement.
+- `optimize_magnitude_threshold` (default 1.0 = the decoder's own default): Pixel
+  magnitude threshold for Optimize's decode pass, as Decode's `magnitude_threshold`.
+  Optimize never read `magnitude_threshold`; it now warns when given it.
 - `scale_factor_floor_ratio` (default 0, off): Raises every scale factor to at
   least this fraction of the largest.
 - `initial_scale_factors` (`ones` or `image_mean`), `initial_scale_factor_planes`:
