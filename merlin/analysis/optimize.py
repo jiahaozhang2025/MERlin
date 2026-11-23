@@ -10,6 +10,7 @@ import random
 import pickle
 import os
 import time
+import warnings
 
 from concurrent.futures import ThreadPoolExecutor
 
@@ -258,6 +259,33 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         # trace, so a global rescale cancels and only the ratios between bits matter.
         if 'scale_factor_floor_ratio' not in self.parameters:
             self.parameters['scale_factor_floor_ratio'] = 0
+
+        # Pixels whose scale-factor-normalised trace norm is below this are not
+        # decoded in this task's decode pass, exactly as Decode's
+        # magnitude_threshold does (decode_pixels' magnitudeThreshold; same
+        # units, since both normalise by the mean-1 scale factors). So the
+        # barcodes the scale factors, backgrounds and chromatic samples are
+        # taken from can exclude the dim pixels Decode will not call anyway.
+        # The default 1.0 is decode_pixels' own default, i.e. what Optimize has
+        # always used. Added 2026-11: Optimize never read 'magnitude_threshold'
+        # (a Decode setting), which was silently ignored when an Optimize block
+        # set it; that name is still not read here, so the saved Optimize tasks
+        # that carry it keep their meaning.
+        if 'optimize_magnitude_threshold' not in self.parameters:
+            self.parameters['optimize_magnitude_threshold'] = 1.0
+        threshold = self.parameters['optimize_magnitude_threshold']
+        if isinstance(threshold, bool) \
+                or not isinstance(threshold, (int, float, np.integer,
+                                              np.floating)) \
+                or not np.isfinite(threshold) or threshold < 0:
+            raise ValueError('optimize_magnitude_threshold must be a number '
+                             '>= 0, got %r' % (threshold,))
+        if 'magnitude_threshold' in self.parameters:
+            warnings.warn(
+                "%s: 'magnitude_threshold' is a Decode setting; Optimize does "
+                "not use it (its decode pass uses optimize_magnitude_threshold"
+                ", now %r)" % (analysisName or type(self).__name__, threshold),
+                stacklevel=2)
 
         # 'ones' (stock) or 'image_mean' to seed the first iteration from the
         # per-bit plane mean. See _calculate_initial_scale_factors.
@@ -756,6 +784,8 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                                             tilingNumThreads = self.parameters['tiling_num_threads'],
                                             neighborNumJobs = 1 if self.parameters['tiling_num_threads'] > 1 else -1,
                                             distanceThreshold = distance_threshold,
+                                            magnitudeThreshold = float(
+                                                self.parameters['optimize_magnitude_threshold']),
                                             distanceMetric = self.parameters['distance_metric'],
                                             useGpu = self.parameters['use_gpu'],
                                             tilingFactor = self.parameters['tiling_factor'])
@@ -1490,6 +1520,8 @@ class OptimizeIterationFOV(OptimizeIteration):
             lowPassSigma=0,
             tilingOverlap=self.parameters['tiling_overlap'],
             distanceThreshold=self.parameters['distance_threshold'],
+            magnitudeThreshold=float(
+                self.parameters['optimize_magnitude_threshold']),
             distanceMetric=self.parameters['distance_metric'])
 
         # as OptimizeIteration: the crop region or the whole frame
