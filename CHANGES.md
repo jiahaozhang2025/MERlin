@@ -410,6 +410,12 @@ Opt-in tasks; nothing changes unless an analysis lists them
     no rotation. This is the only way an angle is estimated. Lida Cheng's
     `rotation_correction` (one angle per FOV from the 2D frame) was the
     starting point.
+  - `affine_correction` (default false): Per-FOV 2x2 linear part L(z) on top
+    of the round angle, fitted in depth from tile fits at the xy sample depths
+    (`affine_*` options); table `affine_xx/xy/yx/yy`, `affine_center_x/y`; QC
+    `affine_fit_status_<fov>.csv`, `affine_samples_<fov>.csv`. Requires
+    `rotation_task`; a stack with too few usable samples or an unfitted z keeps
+    the identity, with a flag.
   - `z_fit_status_<fov>.csv`, `z_neighbor_substitutions.csv`, `write_qc_table`:
     QC outputs.
   - `stack_num_threads`, `per_z_slice_num_threads`, `plane_cache_size`:
@@ -491,7 +497,8 @@ Opt-in tasks; nothing changes unless an analysis lists them
   PolyWarp round angle (`rotation_task`), round rotation
   (`FiducialRoundRotation`), surface-first registration (`measure_on`
   `fiducial_frame` with `rigid_source` `frame`), xy zero-shift locks
-  (`xy_reject_zero_lock`).
+  (`xy_reject_zero_lock`), PolyWarp linear part (`affine_correction`,
+  restored 2026-11, now also without `rotation_task`).
 - Removed: PolyWarp's per-stack in-plane angle (`rotation_correction` without
   `rotation_task`, with `rotation_tiles`, `rotation_tile_min_snr`,
   `rotation_min_tiles`, `rotation_min_planes`, `rotation_max_degrees`,
@@ -500,8 +507,6 @@ Opt-in tasks; nothing changes unless an analysis lists them
   and `rotation_correction` true is redundant next to `rotation_task`. A task
   with `rotation_correction` true alone keeps its tables readable (Decode
   applies their angle) but refuses to run.
-- Removed: PolyWarp's `affine_correction` (per-FOV linear part) and its
-  `affine_*` options; a task.json carrying `affine_*` keys is no longer supported.
 - More tests: molecule deduplication and its area bins, camera hot pixels, the
   image-space and tiled decode crops, and Optimize's crop region.
 - `-i`: Accepts a fragment range (`0-25`) or list (`3,8,11`), run in one process.
