@@ -62,7 +62,11 @@ def warp_transformations(warpTask, fov: int, dataChannels=None) -> list:
     # Opt-in warps can expose z-aware/full chromatic sampling support without
     # changing the sampling transformations returned to image consumers.
     if hasattr(warpTask, 'get_crop_transformations'):
-        return list(warpTask.get_crop_transformations(fov, dataChannels))
+        # None: the warp has nothing special for the crop (a
+        # FiducialPolynomialWarp3D without bspline_correction)
+        crop = warpTask.get_crop_transformations(fov, dataChannels)
+        if crop is not None:
+            return list(crop)
     transforms = list(warpTask.get_transformation(fov))
     if dataChannels is None:
         return transforms

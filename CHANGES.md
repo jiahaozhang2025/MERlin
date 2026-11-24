@@ -416,9 +416,24 @@ Opt-in tasks; nothing changes unless an analysis lists them
   - `affine_correction` (default false): Per-FOV 2x2 linear part L(z) on top
     of the round angle, fitted in depth from tile fits at the xy sample depths
     (`affine_*` options); table `affine_xx/xy/yx/yy`, `affine_center_x/y`; QC
-    `affine_fit_status_<fov>.csv`, `affine_samples_<fov>.csv`. Requires
-    `rotation_task`; a stack with too few usable samples or an unfitted z keeps
-    the identity, with a flag.
+    `affine_fit_status_<fov>.csv`, `affine_samples_<fov>.csv`. Without
+    `rotation_task`, L also takes up the whole-sample turn. A stack with too few
+    usable samples or an unfitted z keeps the identity, with a flag.
+  - `bspline_correction` (default false): Per-FOV smooth field g(z) across the
+    frame (cubic tensor B-spline, `bspline_intervals` per side) instead of the
+    linear part, fitted per xy sample depth by GCV-penalised least squares on
+    `bspline_tiles`^2 tile shifts, each coefficient a curve in depth
+    (`bspline_*` options); the xy samples are moved by the frame-correlation
+    weighted mean of g. Table `bspline_intervals/width/height`,
+    `bspline_x_k/y_k`; `_row_transform` gives a `FieldTransform`;
+    `get_crop_transformations()` feeds Decode's adaptive crop; QC
+    `bspline_fit_status_<fov>.csv`, `bspline_samples_<fov>.csv`. Not with
+    `affine_correction` or `rotation_task`.
+  - `depth_fit` (default `polynomial`): `pspline` makes every curve in depth (z,
+    xy, linear part, field coefficients) a cubic B-spline with
+    `depth_spline_intervals` intervals and a GCV-chosen second-difference
+    penalty (a line unless the samples call for more), same robust trimming;
+    coefficient columns `<name>_s<k>`.
   - `z_fit_status_<fov>.csv`, `z_neighbor_substitutions.csv`, `write_qc_table`:
     QC outputs.
   - `stack_num_threads`, `per_z_slice_num_threads`, `plane_cache_size`:

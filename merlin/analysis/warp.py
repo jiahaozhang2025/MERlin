@@ -13,10 +13,166 @@ from skimage import transform
 from skimage import registration
 from skimage import morphology
 import cv2
+from scipy.interpolate import BSpline
 
 from merlin.core import analysistask
 from merlin.util import registration as merlin_registration
 from merlin.util import aberration
+
+
+# ======================================================================
+# Uniform cubic B-splines, shared by FiducialPolynomialWarp3D's spline depth
+# curves (depth_fit 'pspline') and its frame B-spline (bspline_correction)
+# ======================================================================
+
+# Penalty weights tried by _penalised_fit, smallest to largest. The fit's
+# basis values are at most 1 and its targets are in pixels or microns, so the
+# range covers an interpolating curve at the bottom and the penalty's null
+# space (a straight line, or a bilinear field on the frame) at the top.
+_PENALTY_GRID = 10.0 ** np.arange(-4.0, 9.01, 0.5)
+
+
+def _uniform_knots(lo: float, hi: float, intervals: int,
+                   degree: int = 3) -> np.ndarray:
+    """Knots of a uniform B-spline basis with `intervals` equal intervals on
+    [lo, hi], extended by `degree` knots on each side (intervals + degree
+    basis functions)."""
+    step = (float(hi) - float(lo)) / int(intervals)
+    return float(lo) + step * np.arange(-degree, int(intervals) + degree + 1)
+
+
+def bspline_basis(values, lo: float, hi: float, intervals: int,
+                  degree: int = 3) -> np.ndarray:
+    """Design matrix (n, intervals + degree) of the uniform B-spline basis on
+    [lo, hi] at values, which are clipped into [lo, hi] (a curve is constant
+    beyond its domain). The rows sum to 1, so a constant curve has every
+    coefficient equal to that constant."""
+    knots = _uniform_knots(lo, hi, intervals, degree)
+    values = np.clip(np.asarray(values, dtype=float).ravel(),
+                     knots[degree], knots[-degree - 1])
+    return BSpline.design_matrix(values, knots, degree,
+                                 extrapolate=False).toarray()
+
+
+def second_difference_penalty(count: int) -> np.ndarray:
+    """D'D for the second differences of `count` coefficients: zero exactly
+    for coefficients on a straight line."""
+    difference = np.diff(np.eye(count), 2, axis=0)
+    return difference.T @ difference
+
+
+def penalised_fit(design: np.ndarray, target: np.ndarray,
+                  penalty: np.ndarray, weight: np.ndarray = None,
+                  gamma: float = 1.4):
+    """Penalised least squares with its weight chosen by generalised
+    cross-validation: minimises sum w (target - design c)^2 + lam c'Pc over
+    the lam of _PENALTY_GRID that minimises
+    n RSS_w / (n - gamma tr(H))^2. gamma > 1 is the usual guard against GCV
+    choosing too wiggly a fit on few points. Returns (c, lam, edf); edf =
+    tr(H), the fit's effective number of parameters."""
+    n = len(target)
+    w = np.ones(n) if weight is None else np.asarray(weight, dtype=float)
+    weighted = design * w[:, None]
+    gram = design.T @ weighted
+    moment = weighted.T @ target
+    best = None
+    for lam in _PENALTY_GRID:
+        system = gram + lam * penalty + 1e-12 * np.eye(len(gram))
+        coefficients = np.linalg.solve(system, moment)
+        edf = float(np.trace(np.linalg.solve(system, gram)))
+        if n - gamma * edf <= 0.5:
+            continue
+        rss = float(np.sum(w * (target - design @ coefficients) ** 2))
+        score = n * rss / (n - gamma * edf) ** 2
+        if best is None or score < best[0]:
+            best = (score, coefficients, float(lam), edf)
+    if best is None:
+        # too few points for any penalty weight to leave slack: the
+        # penalty's null space
+        lam = float(_PENALTY_GRID[-1])
+        system = gram + lam * penalty + 1e-12 * np.eye(len(gram))
+        coefficients = np.linalg.solve(system, moment)
+        return coefficients, lam, float(np.trace(np.linalg.solve(system, gram)))
+    return best[1], best[2], best[3]
+
+
+class FieldTransform:
+
+    """output->input map of a transformation-table row of a
+    FiducialPolynomialWarp3D with bspline_correction:
+
+        input = p + g(p) + t
+
+    t = (xshift, yshift), the table's translation, and g a smooth field over
+    the frame, a uniform cubic tensor B-spline with `intervals` intervals per
+    side on [0, width - 1] x [0, height - 1]; coefficient k of each component
+    belongs to basis function (iy, ix) = divmod(k, intervals + 3).
+
+    Callable like a skimage transform (coords (n, 2) as (x, y) in, input
+    coordinates out), so transform.warp() and point mapping work. There is no
+    3x3 matrix: a consumer that reads .params fails loudly rather than
+    silently dropping g. get_aligned_image() resamples through
+    coordinate_map(), Decode's adaptive crop through
+    FiducialPolynomialWarp3D.get_crop_transformations()."""
+
+    def __init__(self, xshift: float, yshift: float, coefficientsX,
+                 coefficientsY, intervals: int, width: int, height: int):
+        self.translation = np.array([float(xshift), float(yshift)])
+        self.intervals = int(intervals)
+        self.width, self.height = int(width), int(height)
+        count = self.intervals + 3
+        self.coefficientsX = np.asarray(coefficientsX, dtype=float) \
+            .reshape(count, count)
+        self.coefficientsY = np.asarray(coefficientsY, dtype=float) \
+            .reshape(count, count)
+        if not (np.all(np.isfinite(self.coefficientsX))
+                and np.all(np.isfinite(self.coefficientsY))
+                and np.all(np.isfinite(self.translation))):
+            raise ValueError('transformation row with a non-finite frame '
+                             'B-spline or translation')
+
+    def _basis_x(self, x):
+        return bspline_basis(x, 0.0, self.width - 1.0, self.intervals)
+
+    def _basis_y(self, y):
+        return bspline_basis(y, 0.0, self.height - 1.0, self.intervals)
+
+    def field(self, x, y):
+        """g at points (x, y): arrays (gx, gy)."""
+        bx, by = self._basis_x(x), self._basis_y(y)
+        return (np.einsum('ni,ij,nj->n', by, self.coefficientsX, bx),
+                np.einsum('ni,ij,nj->n', by, self.coefficientsY, bx))
+
+    def __call__(self, coords):
+        coords = np.atleast_2d(np.asarray(coords, dtype=float))
+        gx, gy = self.field(coords[:, 0], coords[:, 1])
+        return coords + np.column_stack([gx, gy]) + self.translation
+
+    def inverse(self, coords):
+        raise NotImplementedError('FieldTransform has no closed-form inverse')
+
+    def coordinate_map(self, shape) -> np.ndarray:
+        """(2, rows, cols) input coordinates (row, col) of every output
+        pixel of an image of this shape, for transform.warp(image, map)."""
+        rows, cols = int(shape[0]), int(shape[1])
+        bx = self._basis_x(np.arange(cols))
+        by = self._basis_y(np.arange(rows))
+        gx = by @ self.coefficientsX @ bx.T
+        gy = by @ self.coefficientsY @ bx.T
+        rowGrid, colGrid = np.mgrid[0:rows, 0:cols].astype(np.float64)
+        return np.stack([rowGrid + gy + self.translation[1],
+                         colGrid + gx + self.translation[0]])
+
+    def border_displacement(self, step: int = 8):
+        """(dx, dy) = input - output along the frame border, every `step`
+        px plus the corners: what Decode's adaptive crop must cover."""
+        xs = np.unique(np.r_[np.arange(0, self.width, step), self.width - 1])
+        ys = np.unique(np.r_[np.arange(0, self.height, step),
+                             self.height - 1])
+        x = np.r_[xs, xs, np.zeros(len(ys)), np.full(len(ys), self.width - 1)]
+        y = np.r_[np.zeros(len(xs)), np.full(len(xs), self.height - 1), ys, ys]
+        gx, gy = self.field(x, y)
+        return gx + self.translation[0], gy + self.translation[1]
 
 
 class Warp(analysistask.ParallelAnalysisTask):
@@ -861,6 +1017,60 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
     remove. affine_samples (scatter of the samples about the fit) and
     affine_fit_status (residual_ppm) show how large it is.
 
+    PER-FOV SMOOTH FIELD ACROSS THE FRAME THAT CHANGES WITH DEPTH
+    (bspline_correction, default off; not with affine_correction or
+    rotation_task). A gel can bend across the frame, which no linear part
+    removes. With the option on, every non-reference stack gets a field g(z)
+    over the frame, a uniform cubic tensor B-spline with bspline_intervals
+    intervals per side, and input = p + g_z(p) + t(z), t = (xshift, yshift):
+
+      b1. as a1, at every xy sample depth the moving plane is shifted by
+          that depth's xy sample s_w;
+      b2. both planes are cut into bspline_tiles x bspline_tiles tiles, each
+          tile pair correlated and rejected as in a2 (bspline_tile_min_snr),
+          and the field F (content at reference p sits in the shifted plane
+          at p + F(p)) is fitted to the tile displacements by penalised
+          least squares, weighted by tile snr, with a second-difference
+          penalty along x and y whose weight generalised cross-validation
+          picks per sample (bspline_gcv_gamma); heavily penalised, F is
+          bilinear, which holds every linear map. Tiles more than 3 robust sd
+          off are trimmed (twice at most, never below bspline_min_tiles) and
+          the kept tiles must spread over the frame as in a2;
+      b3. bspline_refine_passes residual passes on the moving plane
+          resampled by the field so far; the residual field adds to F (first
+          order in its size, which is sub-pixel);
+      b4. g = F - F(c) (zero at the frame centre c); each of its
+          coefficients is a curve in depth (bspline_polynomial_order, or a
+          spline with depth_fit 'pspline'), robustly trimmed; with fewer than
+          bspline_min_samples usable samples g is zero and the stack is
+          registered exactly as without the option;
+      b5. the xy samples become s = s_w + <g_z>, the mean of the fitted
+          field over the frame weighted by each pixel's contribution to the
+          frame correlation (the product of the two planes) -- what the
+          whole-frame correlation measured; for a linear field this is g at
+          the beads' centroid, as in a5 -- before the xy curves are fitted.
+
+    The table gains bspline_intervals, bspline_width, bspline_height and
+    bspline_x_k / bspline_y_k (g's coefficients at each plane);
+    _row_transform returns a FieldTransform for such a row, get_aligned_image
+    resamples through its dense coordinate map (the same bilinear sampling as
+    the matrix transforms), and Decode's adaptive crop reads the border
+    displacements from get_crop_transformations(). polynomial_coefficients
+    gains the coefficient curves (bspline_x<k>_..., bspline_y<k>_...), and
+    bspline_fit_status / bspline_samples are written (see their getters).
+    finalize() does not repair g: a stack whose z was unfitted keeps g = 0.
+
+    DEPTH CURVES (depth_fit). 'polynomial' (default): z, xy, the linear part's
+    elements and the field's coefficients are polynomials in depth of their
+    options' orders. 'pspline': each is instead a cubic B-spline with
+    depth_spline_intervals equal intervals over the depth range of the image
+    and fiducial planes, with a second-difference penalty whose weight GCV
+    (gamma depth_spline_gcv_gamma) picks per curve -- a straight line unless
+    the samples call for more -- inside the same robust trimming; the
+    *_polynomial_order options are not used. The coefficient tables then hold
+    <name>_s<k> (basis k) instead of <name>_c<k> (power k), and finalize()'s
+    neighbour substitution refits the donors' median curve as a spline.
+
     RIGID WALK CONFIRMATION (rigid_walk_confirm, default off). The walk's
     first plane is searched wide, so that it can overrule a bad 2D frame. On
     a self-similar bead field that wide search can also lock onto a ghost
@@ -1322,6 +1532,76 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         # 2026-11: on a dataset whose round angle cannot be measured reliably
         # (a defocused surface frame) L is the only in-plane model.
 
+        # ---- depth curves (see the class docstring, DEPTH CURVES) ----
+        # 'polynomial' (the default): every curve in depth is a polynomial of
+        # its option's order (z_polynomial_order, xy_polynomial_order,
+        # affine_polynomial_order, bspline_polynomial_order) and nothing is
+        # computed or written differently. 'pspline': every curve is a
+        # penalised cubic B-spline instead -- depth_spline_intervals equal
+        # intervals over the stack's depth range, a second-difference penalty
+        # whose weight generalised cross-validation picks per curve (with
+        # gamma depth_spline_gcv_gamma), so a curve is a straight line unless
+        # its samples call for more -- with the same robust trimming. The
+        # *_polynomial_order options are then not used.
+        if 'depth_fit' not in self.parameters:
+            self.parameters['depth_fit'] = 'polynomial'
+        if self.parameters['depth_fit'] not in ('polynomial', 'pspline'):
+            raise ValueError("depth_fit must be 'polynomial' or 'pspline'")
+        if 'depth_spline_intervals' not in self.parameters:
+            self.parameters['depth_spline_intervals'] = 12
+        if 'depth_spline_gcv_gamma' not in self.parameters:
+            self.parameters['depth_spline_gcv_gamma'] = 1.4
+
+        # ---- per-fov smooth field across the frame that changes with depth
+        # (see the class docstring, bspline_correction) ----
+        # False (the default): nothing is measured, computed or written
+        # differently. True: a cubic tensor B-spline field with
+        # bspline_intervals intervals per side ((bspline_intervals + 3)^2
+        # coefficients per component), measured on bspline_tiles x
+        # bspline_tiles tiles at every xy sample depth, its penalty weight
+        # picked per sample by GCV (gamma bspline_gcv_gamma); each coefficient
+        # is then a curve in depth (bspline_polynomial_order, or a spline with
+        # depth_fit 'pspline'). It replaces affine_correction (a linear map
+        # is one such field), so the two cannot both be on.
+        if 'bspline_correction' not in self.parameters:
+            self.parameters['bspline_correction'] = False
+        if not isinstance(self.parameters['bspline_correction'],
+                          (bool, np.bool_)):
+            raise ValueError('bspline_correction must be true or false')
+        for name, default in (('bspline_intervals', 2), ('bspline_tiles', 8),
+                              ('bspline_min_tiles', 16),
+                              ('bspline_refine_passes', 1),
+                              ('bspline_min_samples', 8),
+                              ('bspline_polynomial_order', 3)):
+            if name not in self.parameters:
+                self.parameters[name] = default
+        if 'bspline_tile_min_snr' not in self.parameters:
+            self.parameters['bspline_tile_min_snr'] = 8.0
+        if 'bspline_gcv_gamma' not in self.parameters:
+            self.parameters['bspline_gcv_gamma'] = 1.4
+        for name in ('depth_spline_intervals', 'bspline_intervals',
+                     'bspline_tiles', 'bspline_min_tiles',
+                     'bspline_refine_passes', 'bspline_min_samples',
+                     'bspline_polynomial_order'):
+            value = self.parameters[name]
+            if not isinstance(value, (int, np.integer)) \
+                    or isinstance(value, bool) or value < 0:
+                raise ValueError('%s must be an integer >= 0' % name)
+        if self.parameters['depth_spline_intervals'] < 1 \
+                or self.parameters['bspline_intervals'] < 1:
+            raise ValueError('depth_spline_intervals and bspline_intervals '
+                             'must be at least 1')
+        if self.parameters['bspline_tiles'] < 2:
+            raise ValueError('bspline_tiles must be at least 2')
+        if self.parameters['bspline_correction']:
+            if self.parameters['affine_correction']:
+                raise ValueError('bspline_correction and affine_correction '
+                                 'cannot both be on: the B-spline field holds '
+                                 'the linear part')
+            if self.parameters['rotation_task']:
+                raise ValueError('bspline_correction is not implemented with '
+                                 'rotation_task')
+
         # Options of the removed per-stack angle, and how an old analysis json
         # or saved task.json that still sets them is read. Dropping them where
         # they carry nothing keeps the saved and the regenerated parameters of
@@ -1524,17 +1804,16 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         c, s = np.cos(theta), np.sin(theta)
         return c * x - s * y, s * x + c * y
 
-    @staticmethod
-    def _sample_shift(rigidY: float, rigidX: float, shiftCoefficients,
+    def _sample_shift(self, rigidY: float, rigidX: float, shiftCoefficients,
                       zPosition: float):
         """The (dy, dx) a moving plane is shifted by when sampled at
-        zPosition: the rigid offset, or, given (y, x) polynomial
-        coefficients (z_xy_refine), the xy fit at that depth."""
+        zPosition: the rigid offset, or, given (y, x) curves (z_xy_refine),
+        the xy fit at that depth."""
         if shiftCoefficients is None:
             return rigidY, rigidX
         yCoefficients, xCoefficients = shiftCoefficients
-        return (float(np.polyval(yCoefficients, zPosition)),
-                float(np.polyval(xCoefficients, zPosition)))
+        return (float(self._curve_eval(yCoefficients, float(zPosition))),
+                float(self._curve_eval(xCoefficients, float(zPosition))))
 
     def _zncc(self, first: np.ndarray, second: np.ndarray) -> float:
         """Normalised cross-correlation over the jointly non-zero pixels."""
@@ -1666,6 +1945,140 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         if kept.sum() < order + 2:
             kept = finite
         return np.polyfit(z[kept], values[kept], order), kept
+
+    # ---- depth curves: polynomial (default) or penalised spline ----------
+    # Every curve in depth (z offset, xy shift, the linear part's elements,
+    # the frame B-spline's coefficients) is fitted, evaluated, stored and
+    # re-fitted through these, so depth_fit switches all of them at once. A
+    # curve is a coefficient array: np.polyval order for 'polynomial', the
+    # spline coefficients over _depth_domain() for 'pspline'.
+
+    def _spline_depth(self) -> bool:
+        return self.parameters['depth_fit'] == 'pspline'
+
+    def _depth_domain(self):
+        """(lo, hi): every depth a curve is evaluated at -- the image planes
+        and every channel's fiducial planes."""
+        if getattr(self, '_depthDomainCache', None) is None:
+            organization = self.dataSet.get_data_organization()
+            depths = [np.asarray(self.dataSet.get_z_positions(), dtype=float)]
+            for dataChannel in organization.get_data_channels():
+                depths.append(np.asarray(
+                    organization.get_fiducial3D_stack_frame_zPos(dataChannel),
+                    dtype=float))
+            depths = np.concatenate(depths)
+            lo, hi = float(depths.min()), float(depths.max())
+            if hi <= lo:
+                hi = lo + 1.0
+            self._depthDomainCache = (lo, hi)
+        return self._depthDomainCache
+
+    def _depth_basis(self, z) -> np.ndarray:
+        lo, hi = self._depth_domain()
+        return bspline_basis(z, lo, hi,
+                             int(self.parameters['depth_spline_intervals']))
+
+    def _curve_size(self, order: int) -> int:
+        if self._spline_depth():
+            return int(self.parameters['depth_spline_intervals']) + 3
+        return int(order) + 1
+
+    def _curve_zero(self, order: int) -> np.ndarray:
+        return np.zeros(self._curve_size(order))
+
+    def _curve_constant(self, value: float, order: int) -> np.ndarray:
+        """The constant curve: for a spline every coefficient is the value
+        (the basis sums to 1)."""
+        if self._spline_depth():
+            return np.full(self._curve_size(order), float(value))
+        return np.r_[np.zeros(int(order)), float(value)]
+
+    def _curve_eval(self, coefficients, z):
+        """The curve at depth(s) z (a float for a scalar z)."""
+        scalar = np.ndim(z) == 0
+        if self._spline_depth():
+            values = self._depth_basis(np.atleast_1d(z)) @ np.asarray(
+                coefficients, dtype=float)
+            return float(values[0]) if scalar else values
+        values = np.polyval(coefficients, z)
+        return float(values) if scalar else values
+
+    def _spline_minimum_points(self) -> int:
+        # the penalty's null space is a straight line: two points fix it, and
+        # the trimming needs slack on top
+        return 4
+
+    def _robust_curvefit(self, z: np.ndarray, values: np.ndarray, order: int,
+                         usable=None):
+        """_robust_polyfit for the task's depth curves: the polynomial fit
+        itself for 'polynomial'; for 'pspline' the same iterative sigma
+        trimming around a GCV-penalised spline. Returns (coefficients,
+        kept)."""
+        if not self._spline_depth():
+            return self._robust_polyfit(z, values, order, usable)
+        z = np.asarray(z, dtype=float)
+        values = np.asarray(values, dtype=float)
+        finite = np.isfinite(z) & np.isfinite(values)
+        if usable is not None:
+            finite &= np.asarray(usable, dtype=bool)
+        minPoints = self._spline_minimum_points()
+        if finite.sum() < minPoints:
+            return self._curve_zero(order), finite
+        count = self._curve_size(order)
+        penalty = second_difference_penalty(count)
+        gamma = float(self.parameters['depth_spline_gcv_gamma'])
+
+        def fit(mask):
+            return penalised_fit(self._depth_basis(z[mask]), values[mask],
+                                 penalty, gamma=gamma)[0]
+
+        kept = finite.copy()
+        for _ in range(self.parameters['robust_trim_iterations']):
+            if kept.sum() < minPoints:
+                break
+            coefficients = fit(kept)
+            residuals = np.full(len(z), np.inf)
+            residuals[finite] = values[finite] - self._depth_basis(
+                z[finite]) @ coefficients
+            scale = 1.4826 * np.median(
+                np.abs(residuals[kept] - np.median(residuals[kept]))) + 1e-9
+            candidate = finite & (np.abs(residuals)
+                                  < self.parameters['robust_trim_sigma'] * scale)
+            if candidate.sum() < minPoints:
+                break
+            kept = candidate
+        if kept.sum() < minPoints:
+            kept = finite
+        return fit(kept), kept
+
+    def _refit_curve(self, z: np.ndarray, values: np.ndarray,
+                     order: int) -> np.ndarray:
+        """A curve through a densely given curve (finalize()'s pointwise
+        median of donor curves): least squares, no trimming, no penalty."""
+        if self._spline_depth():
+            coefficients, *_ = np.linalg.lstsq(self._depth_basis(z), values,
+                                               rcond=None)
+            return coefficients
+        return np.polyfit(z, values, order)
+
+    def _curve_columns(self, prefix: str, coefficients) -> dict:
+        """Coefficient-table columns of one curve: '<prefix>_c<k>' (k = power
+        of z) for a polynomial, '<prefix>_s<k>' (k = basis index) for a
+        spline."""
+        if self._spline_depth():
+            return {'%s_s%d' % (prefix, k): float(v)
+                    for k, v in enumerate(coefficients)}
+        return {'%s_c%d' % (prefix, k): float(v)
+                for k, v in enumerate(np.asarray(coefficients)[::-1])}
+
+    def _curve_from_row(self, row, prefix: str, order: int) -> np.ndarray:
+        """The inverse of _curve_columns, from a coefficient-table row."""
+        if self._spline_depth():
+            return np.array([float(row['%s_s%d' % (prefix, k)])
+                             for k in range(self._curve_size(order))])
+        return np.array([float(row['%s_c%d' % (prefix, k)])
+                         for k in range(int(order), -1, -1)
+                         if '%s_c%d' % (prefix, k) in row])
 
     # ==================================================================
     # tile displacements: FiducialRoundRotation's angle and
@@ -2091,7 +2504,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
 
         def measure_one(planeIndex):
             zPosition = zPositions[planeIndex]
-            zOffset = float(np.polyval(zCoefficients, zPosition))
+            zOffset = float(self._curve_eval(zCoefficients, float(zPosition)))
             fixedImage = self._fiducial_plane(0, fov, planeIndex)
             movingImage = self._fiducial_plane_at_z(
                 dataChannel, fov, zPosition + zOffset)
@@ -2144,18 +2557,20 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         rigid_only channel), kept all false and rigidFallback true. rigidY /
         rigidX must be in the frame the samples are in."""
         if not self.parameters['xy_reject_zero_lock']:
-            return (self._robust_polyfit(sampleZ, sampleY, order),
-                    self._robust_polyfit(sampleZ, sampleX, order), False)
+            return (self._robust_curvefit(sampleZ, sampleY, order),
+                    self._robust_curvefit(sampleZ, sampleX, order), False)
         usable = (~np.asarray(zeroLock, dtype=bool)
                   & np.isfinite(sampleZ) & np.isfinite(sampleY)
                   & np.isfinite(sampleX))
-        if int(usable.sum()) < order + 2:
+        minimum = self._spline_minimum_points() if self._spline_depth() \
+            else order + 2
+        if int(usable.sum()) < minimum:
             nothing = np.zeros(len(sampleZ), bool)
-            return ((np.r_[np.zeros(order), float(rigidY)], nothing),
-                    (np.r_[np.zeros(order), float(rigidX)], nothing.copy()),
+            return ((self._curve_constant(rigidY, order), nothing),
+                    (self._curve_constant(rigidX, order), nothing.copy()),
                     True)
-        return (self._robust_polyfit(sampleZ, sampleY, order, usable),
-                self._robust_polyfit(sampleZ, sampleX, order, usable), False)
+        return (self._robust_curvefit(sampleZ, sampleY, order, usable),
+                self._robust_curvefit(sampleZ, sampleX, order, usable), False)
 
     @staticmethod
     def _row_transform(row):
@@ -2174,6 +2589,15 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         """
         theta = float(row['rotation_radians']) \
             if 'rotation_radians' in row else 0.0
+        if 'bspline_intervals' in row:
+            intervals = int(row['bspline_intervals'])
+            count = (intervals + 3) ** 2
+            return FieldTransform(
+                float(row['xshift']), float(row['yshift']),
+                [float(row['bspline_x_%d' % k]) for k in range(count)],
+                [float(row['bspline_y_%d' % k]) for k in range(count)],
+                intervals, int(row['bspline_width']),
+                int(row['bspline_height']))
         if 'affine_xx' in row:
             linear = np.array([
                 [float(row['affine_xx']), float(row['affine_xy'])],
@@ -2412,7 +2836,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             fixedImage = self._fiducial_plane(0, fov, planeIndex)
             movingImage = self._fiducial_plane_at_z(
                 dataChannel, fov,
-                zPosition + float(np.polyval(zCoefficients, zPosition)))
+                zPosition + float(self._curve_eval(zCoefficients, zPosition)))
             # a1: the moving plane shifted by the xy pass's own frame shift
             shifted = self._shift_image(movingImage, frameY, frameX)
             record = dict(zPos=zPosition, plane_index=int(planeIndex),
@@ -2476,7 +2900,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         matrices = np.zeros((len(zPositions), 2, 2))
         for (i, j), name in zip(((0, 0), (0, 1), (1, 0), (1, 1)),
                                 self._AFFINE_ELEMENTS):
-            matrices[:, i, j] = np.polyval(coefficients[name], zPositions)
+            matrices[:, i, j] = self._curve_eval(coefficients[name],
+                                                 zPositions)
         return matrices
 
     def _solve_affine(self, fov: int, dataChannel: int, onReference: bool,
@@ -2494,7 +2919,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         samples (the per-sample records, with the fit and the kept flags)
         and, if fitted, centre_y / centre_x (the re-referenced xy samples)."""
         order = int(self.parameters['affine_polynomial_order'])
-        zeros = {name: np.zeros(order + 1) for name in self._AFFINE_ELEMENTS}
+        zeros = {name: self._curve_zero(order)
+                 for name in self._AFFINE_ELEMENTS}
         info = {'source': 'reference', 'fitted': False,
                 'n_samples': 0, 'n_good': 0, 'reason': '',
                 'coefficients': zeros, 'samples': []}
@@ -2513,7 +2939,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         nGood = int(good.sum())
         # the robust fit needs order + 2 points to trim anything
         minSamples = max(int(self.parameters['affine_min_samples']),
-                         order + 2)
+                         self._spline_minimum_points() if self._spline_depth()
+                         else order + 2)
         fitted = nGood >= minSamples
         info.update(source='fit' if fitted else 'identity', fitted=fitted,
                     n_samples=len(samples), n_good=nGood, samples=samples)
@@ -2525,12 +2952,12 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             values = np.array([s['d' + name] for s in samples], dtype=float)
             kept = np.zeros(len(samples), bool)
             if fitted:
-                coefficients[name], goodKept = self._robust_polyfit(
+                coefficients[name], goodKept = self._robust_curvefit(
                     z[good], values[good], order)
                 kept[np.flatnonzero(good)] = goodKept
             else:
-                coefficients[name] = np.zeros(order + 1)
-            fitValues = np.polyval(coefficients[name], z)
+                coefficients[name] = self._curve_zero(order)
+            fitValues = self._curve_eval(coefficients[name], z)
             for record, value, isKept in zip(samples, fitValues, kept):
                 record['fit_d' + name] = float(value) if fitted else np.nan
                 record['kept_d' + name] = bool(isKept)
@@ -2597,6 +3024,372 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         return row
 
     # ==================================================================
+    # bspline_correction: a per-fov smooth field across the frame that
+    # changes with depth (b1-b5 of the class docstring)
+    # ==================================================================
+
+    def _bspline_count(self) -> int:
+        """Coefficients per component of the frame field."""
+        return (int(self.parameters['bspline_intervals']) + 3) ** 2
+
+    def _frame_design(self, x, y) -> np.ndarray:
+        """(n, count) tensor B-spline design matrix of the frame field at
+        points (x, y), coefficient k = (iy, ix) as in FieldTransform."""
+        height, width = self.dataSet.get_image_dimensions()
+        intervals = int(self.parameters['bspline_intervals'])
+        bx = bspline_basis(x, 0.0, width - 1.0, intervals)
+        by = bspline_basis(y, 0.0, height - 1.0, intervals)
+        return (by[:, :, None] * bx[:, None, :]).reshape(len(bx), -1)
+
+    def _frame_penalty(self) -> np.ndarray:
+        """Second differences along x and along y of the coefficient grid;
+        zero on span{1, x, y, xy}, so a heavily penalised field is bilinear
+        (which holds every linear map)."""
+        count = int(self.parameters['bspline_intervals']) + 3
+        dd = second_difference_penalty(count)
+        identity = np.eye(count)
+        return np.kron(dd, identity) + np.kron(identity, dd)
+
+    def _frame_field(self, coefficientsX, coefficientsY, x, y):
+        design = self._frame_design(x, y)
+        return design @ coefficientsX, design @ coefficientsY
+
+    def _resample_field(self, image: np.ndarray, coefficientsX,
+                        coefficientsY, shiftX: float,
+                        shiftY: float) -> np.ndarray:
+        """out(q) = image(q + F(q) - s), zero fill: a moving plane put onto the
+        reference by a frame field F and the shift s it is measured about
+        (the frame shift, in the sense of _bounded_correlation_peak)."""
+        height, width = image.shape
+        transform_ = FieldTransform(-shiftX, -shiftY, coefficientsX,
+                                    coefficientsY,
+                                    int(self.parameters['bspline_intervals']),
+                                    width, height)
+        rows, cols = transform_.coordinate_map(image.shape)
+        return cv2.remap(np.ascontiguousarray(image, dtype=np.float32),
+                         cols.astype(np.float32), rows.astype(np.float32),
+                         interpolation=cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+    def _bspline_tile_fit(self, fixedImage: np.ndarray,
+                          movingImage: np.ndarray) -> dict:
+        """The frame field fitted to the tile displacements of movingImage
+        against fixedImage: the content at reference p sits in movingImage at
+        p + F(p), F a tensor B-spline (bspline_intervals), each component
+        fitted by penalised least squares weighted by tile snr, its penalty
+        weight picked by GCV (bspline_gcv_gamma). Tiles and their rejection
+        are _tile_displacements' with bspline_tiles and
+        bspline_tile_min_snr; tiles whose residual is more than 3 robust sd
+        are dropped and the fit repeated, twice at most, never keeping fewer
+        than bspline_min_tiles. The kept tiles must spread over the frame as
+        affine_correction's must (_AFFINE_MIN_SPREAD_TILES).
+
+        Returns a dict: ok, reason, n_measured, n_usable, n_used, spread_px,
+        rms_px (snr-weighted rms tile residual), cx / cy (the coefficients of
+        F's components) and edf (the x and y fits' effective number of
+        parameters, summed)."""
+        tiles = int(self.parameters['bspline_tiles'])
+        minTiles = max(int(self.parameters['bspline_min_tiles']), 4)
+        vx, vy, dx, dy, weight, measured = self._tile_displacements(
+            fixedImage, movingImage, tiles,
+            float(self.parameters['bspline_tile_min_snr']),
+            weightedPosition=self._affineTilePosition == 'weighted')
+        result = {'ok': False, 'reason': '', 'n_measured': measured,
+                  'n_usable': len(vx), 'n_used': 0, 'spread_px': np.nan,
+                  'rms_px': np.nan, 'cx': None, 'cy': None, 'edf': np.nan}
+        if len(vx) < minTiles:
+            result['reason'] = ('only %d of %d tiles usable (min %d)'
+                                % (len(vx), tiles * tiles, minTiles))
+            return result
+        height, width = fixedImage.shape
+        x = vx + (width - 1) / 2.0
+        y = vy + (height - 1) / 2.0
+        design = self._frame_design(x, y)
+        penalty = self._frame_penalty()
+        gamma = float(self.parameters['bspline_gcv_gamma'])
+
+        def fit(keep):
+            cx, _, edfX = penalised_fit(design[keep], dx[keep], penalty,
+                                        weight[keep], gamma)
+            cy, _, edfY = penalised_fit(design[keep], dy[keep], penalty,
+                                        weight[keep], gamma)
+            residual = np.hypot(dx - design @ cx, dy - design @ cy)
+            return cx, cy, edfX + edfY, residual
+
+        keep = np.ones(len(vx), bool)
+        for _ in range(2):
+            _, _, _, residual = fit(keep)
+            scale = 1.4826 * np.median(residual[keep]) + 1e-6
+            good = residual < 3.0 * scale
+            if good.sum() < minTiles:
+                break
+            keep = good
+        cx, cy, edf, residual = fit(keep)
+        rms = float(np.sqrt(np.sum(weight[keep] * residual[keep] ** 2)
+                            / np.sum(weight[keep])))
+        w = weight[keep] / np.sum(weight[keep])
+        px, py = vx[keep], vy[keep]
+        px, py = px - np.sum(w * px), py - np.sum(w * py)
+        covariance = np.array([[np.sum(w * px * px), np.sum(w * px * py)],
+                               [np.sum(w * px * py), np.sum(w * py * py)]])
+        spread = float(np.sqrt(max(np.linalg.eigvalsh(covariance)[0], 0.0)))
+        minSpread = self._AFFINE_MIN_SPREAD_TILES * min(height, width) / tiles
+        result.update(n_used=int(keep.sum()), spread_px=spread, rms_px=rms,
+                      edf=edf)
+        if spread < minSpread:
+            result['reason'] = ('kept tiles spread %.0f px, below %.0f px: '
+                                'field not determined' % (spread, minSpread))
+            return result
+        result.update(ok=True, cx=cx, cy=cy)
+        return result
+
+    def _measure_bspline_samples(self, fov: int, dataChannel: int,
+                                 zCoefficients, sampleY, sampleX):
+        """bspline_correction, steps b1-b3 of the class docstring, at every
+        depth the xy pass sampled, on the planes it used. sampleY, sampleX
+        are the xy pass's frame shifts, in its order. Returns one dict per
+        sample; an ok sample holds gx_k / gy_k, the coefficients of the field
+        relative to the frame centre, g = F - F(c)."""
+        zPositions = np.asarray(
+            self.dataSet.get_data_organization()
+            .get_fiducial3D_stack_frame_zPos(dataChannel), dtype=float)
+        planeIndices = list(range(1, len(zPositions) - 1,
+                                  self.parameters['xy_sample_step']))
+        if len(planeIndices) != len(sampleY):
+            raise ValueError('bspline_correction: %d xy samples for %d sample '
+                             'planes' % (len(sampleY), len(planeIndices)))
+        frameShift = dict(zip(planeIndices, zip(sampleY, sampleX)))
+        passes = int(self.parameters['bspline_refine_passes'])
+        count = self._bspline_count()
+        height, width = self.dataSet.get_image_dimensions()
+        centreX, centreY = (width - 1) / 2.0, (height - 1) / 2.0
+
+        def measure_one(planeIndex):
+            frameY, frameX = (float(v) for v in frameShift[planeIndex])
+            zPosition = float(zPositions[planeIndex])
+            fixedImage = self._fiducial_plane(0, fov, planeIndex)
+            movingImage = self._fiducial_plane_at_z(
+                dataChannel, fov,
+                zPosition + float(self._curve_eval(zCoefficients, zPosition)))
+            # b1: the moving plane shifted by the xy pass's own frame shift
+            shifted = self._shift_image(movingImage, frameY, frameX)
+            record = dict(zPos=zPosition, plane_index=int(planeIndex),
+                          ok=False, reason='', frame_shift_y=frameY,
+                          frame_shift_x=frameX, edf=np.nan)
+            record['centroid_x'], record['centroid_y'] = \
+                self._correlation_centroid(fixedImage, shifted)
+            # where the frame correlation measures: the mean of each basis
+            # function over the frame, weighted by each pixel's contribution
+            # to the correlation (b5)
+            record['_basis_mean'] = self._correlation_basis_mean(
+                fixedImage, shifted)
+            # b2: field fit on the shifted plane: the content at reference p
+            # sits in the moving plane at p + F(p) - s_w
+            fit = self._bspline_tile_fit(fixedImage, shifted)
+            prefix = 'first pass: '
+            if fit['ok']:
+                cx, cy = fit['cx'].copy(), fit['cy'].copy()
+                # b3: residual passes on the plane resampled by the field so
+                # far; a residual field R composes, to first order in its
+                # size, as F <- F + R
+                for _ in range(passes):
+                    prefix = 'residual pass: '
+                    residual = self._bspline_tile_fit(
+                        fixedImage, self._resample_field(
+                            movingImage, cx, cy, frameX, frameY))
+                    fit = residual
+                    if not residual['ok']:
+                        break
+                    cx, cy = cx + residual['cx'], cy + residual['cy']
+            record.update(n_measured=fit['n_measured'],
+                          n_usable=fit['n_usable'], n_used=fit['n_used'],
+                          spread_px=fit['spread_px'], rms_px=fit['rms_px'],
+                          edf=fit['edf'])
+            for axis in ('x', 'y'):
+                for k in range(count):
+                    record['g%s_%d' % (axis, k)] = np.nan
+            record.update(tile_shift_y=np.nan, tile_shift_x=np.nan)
+            if not fit['ok']:
+                record['reason'] = prefix + fit['reason']
+                return record
+            # g = F - F(c): the basis sums to 1, so subtracting a constant
+            # from every coefficient subtracts it from the field
+            fx, fy = self._frame_field(cx, cy, [centreX], [centreY])
+            for k in range(count):
+                record['gx_%d' % k] = float(cx[k] - fx[0])
+                record['gy_%d' % k] = float(cy[k] - fy[0])
+            record.update(ok=True, tile_shift_x=frameX - float(fx[0]),
+                          tile_shift_y=frameY - float(fy[0]))
+            return record
+
+        return self._map_over_planes(measure_one, planeIndices)
+
+    def _correlation_basis_mean(self, fixedImage: np.ndarray,
+                                movingImage: np.ndarray):
+        """The mean of each frame basis function over the image, weighted by
+        the product of the two aligned planes (_correlation_centroid's
+        weights): <g> = this . (g's coefficients). None if the products do
+        not sum to a positive value."""
+        product = (np.asarray(fixedImage, dtype=np.float64)
+                   * np.asarray(movingImage, dtype=np.float64))
+        total = float(product.sum())
+        if not total > 0:
+            return None
+        height, width = product.shape
+        intervals = int(self.parameters['bspline_intervals'])
+        bx = bspline_basis(np.arange(width), 0.0, width - 1.0, intervals)
+        by = bspline_basis(np.arange(height), 0.0, height - 1.0, intervals)
+        return (by.T @ product @ bx).ravel() / total
+
+    def _bspline_curves_at(self, curves, zPositions) -> np.ndarray:
+        """(n, count) coefficients of one component of the field at each
+        depth, from its per-coefficient curves."""
+        zPositions = np.asarray(zPositions, dtype=float)
+        return np.column_stack([self._curve_eval(curve, zPositions)
+                                for curve in curves]) \
+            if len(curves) else np.zeros((len(zPositions), 0))
+
+    def _solve_bspline(self, fov: int, dataChannel: int, onReference: bool,
+                       zCoefficients, sampleZ, sampleY, sampleX,
+                       zUnfitted: str = None) -> dict:
+        """bspline_correction for one stack: measure (b1-b3), fit each
+        coefficient in depth (b4) and re-reference the xy samples (b5); see
+        the class docstring. Arguments and result as _solve_affine's, with
+        coefficients = {'x': [curve per coefficient], 'y': [...]}."""
+        order = int(self.parameters['bspline_polynomial_order'])
+        count = self._bspline_count()
+        zeros = {axis: [self._curve_zero(order) for _ in range(count)]
+                 for axis in ('x', 'y')}
+        info = {'source': 'reference', 'fitted': False,
+                'n_samples': 0, 'n_good': 0, 'reason': '',
+                'coefficients': zeros, 'samples': []}
+        if onReference:
+            return info
+        if zUnfitted is not None:
+            info.update(source='identity',
+                        reason='z unfitted (%s), not measured' % zUnfitted)
+            return info
+        samples = self._measure_bspline_samples(
+            fov, dataChannel, zCoefficients, sampleY, sampleX)
+        z = np.array([s['zPos'] for s in samples], dtype=float)
+        good = np.array([bool(s['ok']) for s in samples], dtype=bool)
+        nGood = int(good.sum())
+        minSamples = max(int(self.parameters['bspline_min_samples']),
+                         self._spline_minimum_points() if self._spline_depth()
+                         else order + 2)
+        fitted = nGood >= minSamples
+        info.update(source='fit' if fitted else 'identity', fitted=fitted,
+                    n_samples=len(samples), n_good=nGood, samples=samples)
+        if not fitted:
+            info['reason'] = ('only %d of %d samples usable (min %d)'
+                              % (nGood, len(samples), minSamples))
+            return info
+        coefficients = {'x': [], 'y': []}
+        keptCount = np.zeros(len(samples))
+        residuals = []
+        for axis in ('x', 'y'):
+            for k in range(count):
+                values = np.array([s['g%s_%d' % (axis, k)] for s in samples],
+                                  dtype=float)
+                curve, goodKept = self._robust_curvefit(z[good], values[good],
+                                                        order)
+                coefficients[axis].append(curve)
+                kept = np.zeros(len(samples), bool)
+                kept[np.flatnonzero(good)] = goodKept
+                keptCount += kept
+                fitValues = self._curve_eval(curve, z)
+                residuals.append(np.median(np.abs(values[kept]
+                                                  - fitValues[kept])))
+        for record, n in zip(samples, keptCount):
+            record['kept_fraction'] = float(n) / (2 * count)
+        info['coefficients'] = coefficients
+        info['residual_px'] = float(max(residuals)) if residuals else np.nan
+        # b5: the frame shift is the displacement the frame correlation
+        # averages, weighted by each pixel's contribution to it; the
+        # translation of the model p + g(p) - s is s = s_w + <g_z>, g_z the
+        # depth-fitted field (for a linear field <g> is g at the beads'
+        # centroid, affine_correction's a5)
+        fieldX = self._bspline_curves_at(coefficients['x'], z)
+        fieldY = self._bspline_curves_at(coefficients['y'], z)
+        centreY, centreX = [], []
+        for i, record in enumerate(samples):
+            mean = record.get('_basis_mean')
+            if mean is not None:
+                gx, gy = float(mean @ fieldX[i]), float(mean @ fieldY[i])
+            else:
+                gx, gy = 0.0, 0.0
+            record['centre_shift_x'] = record['frame_shift_x'] + gx
+            record['centre_shift_y'] = record['frame_shift_y'] + gy
+            centreX.append(record['centre_shift_x'])
+            centreY.append(record['centre_shift_y'])
+        info['centre_y'] = np.array(centreY)
+        info['centre_x'] = np.array(centreX)
+        return info
+
+    def _bspline_status_row(self, fov: int, dataChannel: int, info: dict,
+                            zPositions) -> dict:
+        """One bspline_fit_status row (see get_bspline_fit_status)."""
+        row = {'fov': fov, 'dataChannel': dataChannel,
+               'n_samples': info['n_samples'], 'n_good': info['n_good'],
+               'fitted': bool(info['fitted']), 'source': info['source'],
+               'reason': info['reason'],
+               'depth_fit': self.parameters['depth_fit'],
+               'z_min_good_um': np.nan, 'z_max_good_um': np.nan,
+               'kept_fraction': np.nan, 'residual_px': np.nan,
+               'max_border_px': 0.0}
+        good = [s for s in info['samples'] if s['ok']]
+        if good:
+            row.update(z_min_good_um=min(s['zPos'] for s in good),
+                       z_max_good_um=max(s['zPos'] for s in good))
+        if info['fitted']:
+            height, width = self.dataSet.get_image_dimensions()
+            intervals = int(self.parameters['bspline_intervals'])
+            fieldX = self._bspline_curves_at(info['coefficients']['x'],
+                                             zPositions)
+            fieldY = self._bspline_curves_at(info['coefficients']['y'],
+                                             zPositions)
+            border = 0.0
+            for cx, cy in zip(fieldX, fieldY):
+                gx, gy = FieldTransform(0.0, 0.0, cx, cy, intervals, width,
+                                        height).border_displacement(32)
+                border = max(border, float(np.max(np.hypot(gx, gy))))
+            row.update(kept_fraction=float(np.median(
+                [s['kept_fraction'] for s in good])),
+                residual_px=info['residual_px'], max_border_px=border)
+        return row
+
+    def get_crop_transformations(self, fov: int, dataChannels=None):
+        """For Decode's adaptive crop (decode.warp_transformations): None,
+        meaning 'use get_transformation()', unless bspline_correction is on.
+        Then two translations per table row (of dataChannels, or all), the
+        smallest and the largest displacement along the frame border: the
+        crop's corner rule cannot see a field that bends between corners."""
+        # getattr: stand-ins built without __init__ have no parameters
+        if not getattr(self, 'parameters', {}).get('bspline_correction'):
+            return None
+        table = self.get_transformation_table(fov)
+        if dataChannels is not None:
+            wanted = sorted({int(c) for c in dataChannels})
+            missing = sorted(set(wanted)
+                             - set(table['dataChannel'].astype(int)))
+            if missing:
+                raise ValueError('fov %d: the warp task has no transformation '
+                                 'for data channels %s' % (fov, missing))
+            table = table[table['dataChannel'].isin(wanted)]
+        out = []
+        for _, row in table.iterrows():
+            t = self._row_transform(row)
+            if isinstance(t, FieldTransform):
+                dx, dy = t.border_displacement()
+                out.append(transform.AffineTransform(
+                    translation=(float(dx.min()), float(dy.min()))))
+                out.append(transform.AffineTransform(
+                    translation=(float(dx.max()), float(dy.max()))))
+            else:
+                out.append(t)
+        return out
+
+    # ==================================================================
     # storage
     # ==================================================================
 
@@ -2619,14 +3412,18 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             if self.parameters['rotation_task']:
                 row['rotation_radians'] = entry.get('theta', 0.0)
             for name in ('z', 'y', 'x'):
-                for order, value in enumerate(entry[name][::-1]):
-                    row['%s_c%d' % (name, order)] = value
+                row.update(self._curve_columns(name, entry[name]))
             if self.parameters['affine_correction']:
-                # polynomials in z of the elements of D = L - I
+                # curves in z of the elements of D = L - I
                 for name in self._AFFINE_ELEMENTS:
-                    for order, value in enumerate(
-                            entry['affine'][name][::-1]):
-                        row['affine_d%s_c%d' % (name, order)] = value
+                    row.update(self._curve_columns('affine_d' + name,
+                                                   entry['affine'][name]))
+            if self.parameters['bspline_correction']:
+                # curves in z of the frame B-spline's coefficients
+                for axis in ('x', 'y'):
+                    for k, curve in enumerate(entry['bspline'][axis]):
+                        row.update(self._curve_columns(
+                            'bspline_%s%d' % (axis, k), curve))
             coefficientRows.append(row)
         self.dataSet.save_dataframe_to_csv(
             pd.DataFrame(coefficientRows), 'polynomial_coefficients',
@@ -2640,9 +3437,9 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             affineHeight, affineWidth = self.dataSet.get_image_dimensions()
         for dataChannel in dataChannels:
             entry = coefficients[dataChannel]
-            zOffset = np.polyval(entry['z'], zPositions)
-            shiftY = np.polyval(entry['y'], zPositions)
-            shiftX = np.polyval(entry['x'], zPositions)
+            zOffset = self._curve_eval(entry['z'], zPositions)
+            shiftY = self._curve_eval(entry['y'], zPositions)
+            shiftX = self._curve_eval(entry['x'], zPositions)
             planeTable = pd.DataFrame({
                 'dataChannel': dataChannel,
                 'zIndex': np.arange(len(zPositions)),
@@ -2669,6 +3466,21 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 planeTable['affine_yy'] = 1.0 + matrices[:, 1, 1]
                 planeTable['affine_center_x'] = (affineWidth - 1) / 2.0
                 planeTable['affine_center_y'] = (affineHeight - 1) / 2.0
+            if self.parameters['bspline_correction']:
+                # the frame field g at each plane (FieldTransform): its
+                # coefficients, and the basis it is on
+                height, width = self.dataSet.get_image_dimensions()
+                planeTable['bspline_intervals'] = int(
+                    self.parameters['bspline_intervals'])
+                planeTable['bspline_width'] = int(width)
+                planeTable['bspline_height'] = int(height)
+                columns = {}
+                for axis in ('x', 'y'):
+                    for k, curve in enumerate(entry['bspline'][axis]):
+                        columns['bspline_%s_%d' % (axis, k)] = \
+                            self._curve_eval(curve, zPositions)
+                planeTable = pd.concat(
+                    [planeTable, pd.DataFrame(columns)], axis=1)
             tableRows.append(planeTable)
         self.dataSet.save_dataframe_to_csv(
             pd.concat(tableRows, ignore_index=True), 'transformation_table',
@@ -2684,6 +3496,29 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
     def get_transformation_table(self, fov: int) -> pd.DataFrame:
         return self.dataSet.load_dataframe_from_csv(
             'transformation_table', self, resultIndex=fov,
+            subdirectory='transformations')
+
+    def get_bspline_fit_status(self, fov: int) -> pd.DataFrame:
+        """bspline_correction: one row per data channel -- n_samples /
+        n_good (sample depths measured / with a usable field fit), fitted,
+        source ('fit', 'identity' = not fitted, field zero, 'reference',
+        'rigid_only'), reason, depth_fit, the depth range of the good
+        samples, kept_fraction (median over samples of the share of the
+        coefficient curves that kept it), residual_px (the largest median
+        |sample - curve| over the coefficients) and max_border_px (the
+        largest |g| on the frame border over the image planes)."""
+        return self.dataSet.load_dataframe_from_csv(
+            'bspline_fit_status', self, resultIndex=fov,
+            subdirectory='transformations')
+
+    def get_bspline_samples(self, fov: int) -> pd.DataFrame:
+        """bspline_correction: one row per measured stack and sample depth
+        -- the tile counts, rms tile residual and edf of the field fit, the
+        frame shift, the tile fit's own shift at the centre, the beads'
+        centroid, the re-referenced shift (centre_shift), and gx_k / gy_k,
+        the measured field relative to the frame centre."""
+        return self.dataSet.load_dataframe_from_csv(
+            'bspline_samples', self, resultIndex=fov,
             subdirectory='transformations')
 
     def get_polynomial_coefficients(self, fov: int) -> pd.DataFrame:
@@ -2833,9 +3668,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
 
         def z_curve(fov, dataChannel):
             row = coefficients_of(fov).loc[dataChannel]
-            poly = [row['z_c%d' % k]
-                    for k in range(zOrder, -1, -1) if 'z_c%d' % k in row]
-            return np.polyval(poly, zPositions)
+            return self._curve_eval(self._curve_from_row(row, 'z', zOrder),
+                                    zPositions)
 
         fitted = {(int(r.fov), int(r.dataChannel)): int(r.n_good)
                   for r in status.itertuples()
@@ -2857,11 +3691,11 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             # the leave-one-out validation was run on.
             curve = np.median(np.vstack([z_curve(f, dataChannel)
                                          for f in donors]), axis=0)
-            newPoly = np.polyfit(zPositions, curve, zOrder)
+            newPoly = self._refit_curve(zPositions, curve, zOrder)
             records.append(dict(
                 fov=fov, dataChannel=dataChannel, n_donors=len(donors),
                 ring_um=usedRing, donors=','.join(str(f) for f in sorted(donors)),
-                span_um=float(np.ptp(np.polyval(newPoly, zPositions))),
+                span_um=float(np.ptp(self._curve_eval(newPoly, zPositions))),
                 coefficients=newPoly))
 
         if not records:
@@ -2875,8 +3709,9 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         for fov, recs in byFov.items():
             coeff = self.get_polynomial_coefficients(fov).set_index('dataChannel')
             for rec in recs:
-                for k, value in enumerate(rec['coefficients'][::-1]):
-                    coeff.loc[rec['dataChannel'], 'z_c%d' % k] = value
+                for column, value in self._curve_columns(
+                        'z', rec['coefficients']).items():
+                    coeff.loc[rec['dataChannel'], column] = value
             coeff = coeff.reset_index()
             self.dataSet.save_dataframe_to_csv(
                 coeff, 'polynomial_coefficients', self.get_analysis_name(),
@@ -2916,11 +3751,10 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         byChannel = coeff.set_index('dataChannel')
         for dataChannel in table['dataChannel'].unique():
             row = byChannel.loc[dataChannel]
-            poly = [row['z_c%d' % k]
-                    for k in range(zOrder, -1, -1) if 'z_c%d' % k in row]
+            curve = self._curve_from_row(row, 'z', zOrder)
             select = table['dataChannel'] == dataChannel
             zPos = table.loc[select, 'zPos'].to_numpy(float)
-            offset = np.polyval(poly, zPos)
+            offset = self._curve_eval(curve, zPos)
             table.loc[select, 'z_offset'] = offset
             table.loc[select, 'zPos_new'] = zPos + offset
         self.dataSet.save_dataframe_to_csv(
@@ -3020,6 +3854,10 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 inputImage, imageColor).astype(inputImage.dtype)
 
         transformation = self._row_transform(row)
+        if isinstance(transformation, FieldTransform):
+            # bspline_correction: the dense input coordinates, same bilinear
+            # sampling and fill as the matrix transforms' warp
+            transformation = transformation.coordinate_map(inputImage.shape)
         warpedImage = transform.warp(inputImage, transformation,
                                      preserve_range=True)
 
@@ -3133,6 +3971,9 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         # measured; its linear part is the identity
         affineReference = (dataOrganization.get_fiducial3D_filename(0, fov)
                            if self.parameters['affine_correction'] else None)
+        # bspline_correction: likewise, the reference stack's field is zero
+        bsplineReference = (dataOrganization.get_fiducial3D_filename(0, fov)
+                            if self.parameters['bspline_correction'] else None)
 
         def solve_stack(item):
             key, members = item
@@ -3151,7 +3992,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 fitted = good >= int(self.parameters['z_min_good_samples']
                                      or 0)
                 if fitted:
-                    coefficients, gateKept = self._robust_polyfit(
+                    coefficients, gateKept = self._robust_curvefit(
                         sampleZ[gate], sampleOffset[gate], zOrder)
                     # gateKept indexes the gated subset; lift it back so the
                     # QC table keeps one row per sample and a gated-out
@@ -3163,7 +4004,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     # mean this round falls back to its rigid xy, and
                     # finalize() may replace the curve from the neighbouring
                     # fovs.
-                    coefficients = np.zeros(zOrder + 1)
+                    coefficients = self._curve_zero(zOrder)
                     kept = np.zeros(len(gate), bool)
                 return good, fitted, coefficients, kept
 
@@ -3237,6 +4078,21 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     xySampleY, xySampleX = \
                         affineInfo['centre_y'], affineInfo['centre_x']
 
+            # bspline_correction (steps b1-b5 of the class docstring): the
+            # same, with a smooth field across the frame for the linear part
+            bsplineInfo = None
+            if self.parameters['bspline_correction']:
+                bsplineInfo = self._solve_bspline(
+                    fov, dataChannel, key == bsplineReference, zCoefficients,
+                    xySampleZ, xySampleY, xySampleX,
+                    zUnfitted=None if zFitted else (
+                        '%d of %d z samples passed the gate, min %s'
+                        % (nGood, len(zGate),
+                           self.parameters['z_min_good_samples'])))
+                if bsplineInfo['fitted']:
+                    xySampleY, xySampleX = \
+                        bsplineInfo['centre_y'], bsplineInfo['centre_x']
+
             if theta != 0.0:
                 # shifts measured on the turned-back planes -> shift of the
                 # frame centre in the moving frame: s = R(theta) s'
@@ -3260,6 +4116,12 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 entry['affine'] = affineInfo['coefficients']
                 affineStatus = self._affine_status_row(
                     fov, dataChannel, affineInfo, self.dataSet.get_z_positions())
+            bsplineStatus = None
+            if bsplineInfo is not None:
+                entry['bspline'] = bsplineInfo['coefficients']
+                bsplineStatus = self._bspline_status_row(
+                    fov, dataChannel, bsplineInfo,
+                    self.dataSet.get_z_positions())
             status = {'fov': fov, 'dataChannel': dataChannel,
                       'n_samples': int(len(zGate)), 'n_good': nGood,
                       'n_gated_out': int(len(zGate) - nGood),
@@ -3279,7 +4141,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 measurements.append(pd.DataFrame({
                     'dataChannel': dataChannel, 'stage': 'z',
                     'zPos': zSampleZ, 'measured': zSampleOffset,
-                    'fitted': np.polyval(zCoefficients, zSampleZ),
+                    'fitted': self._curve_eval(zCoefficients, zSampleZ),
                     'score': zSampleScore, 'kept': zKept,
                     'on_edge': False}))
                 if firstZ is not None:
@@ -3289,17 +4151,17 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     measurements.append(pd.DataFrame({
                         'dataChannel': dataChannel, 'stage': 'z_first',
                         'zPos': fZ, 'measured': fOffset,
-                        'fitted': np.polyval(fCoefficients, fZ),
+                        'fitted': self._curve_eval(fCoefficients, fZ),
                         'score': fScore, 'kept': fKept, 'on_edge': False}))
                 measurements.append(pd.DataFrame({
                     'dataChannel': dataChannel, 'stage': 'y',
                     'zPos': xySampleZ, 'measured': xySampleY,
-                    'fitted': np.polyval(yCoefficients, xySampleZ),
+                    'fitted': self._curve_eval(yCoefficients, xySampleZ),
                     'score': xySnr, 'kept': yKept, 'on_edge': xyEdge}))
                 measurements.append(pd.DataFrame({
                     'dataChannel': dataChannel, 'stage': 'x',
                     'zPos': xySampleZ, 'measured': xySampleX,
-                    'fitted': np.polyval(xCoefficients, xySampleZ),
+                    'fitted': self._curve_eval(xCoefficients, xySampleZ),
                     'score': xySnr, 'kept': xKept, 'on_edge': xyEdge}))
                 if zeroGuard:
                     # xy_reject_zero_lock: which xy samples were dropped as
@@ -3309,8 +4171,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     measurements[-2]['zero_lock'] = xyLock
                     measurements[-1]['zero_lock'] = xyLock
 
-            residualY = xySampleY - np.polyval(yCoefficients, xySampleZ)
-            residualX = xySampleX - np.polyval(xCoefficients, xySampleZ)
+            residualY = xySampleY - self._curve_eval(yCoefficients, xySampleZ)
+            residualX = xySampleX - self._curve_eval(xCoefficients, xySampleZ)
             if zeroGuard:
                 # a zero-shift lock is not a measurement: the residual is the
                 # remaining samples' (NaN if none), while the kept fraction
@@ -3318,7 +4180,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 residualY = residualY[~xyLock]
                 residualX = residualX[~xyLock]
             zResidual = float(np.median(np.abs(
-                zSampleOffset - np.polyval(zCoefficients, zSampleZ))))
+                zSampleOffset - self._curve_eval(zCoefficients, zSampleZ))))
             yResidual = (float(np.median(np.abs(residualY)))
                          if not zeroGuard or len(residualY) else np.nan)
             xResidual = (float(np.median(np.abs(residualX)))
@@ -3392,6 +4254,17 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                          'linear part left at the identity (registered as '
                          'without affine_correction). ***'
                          % (fov, dataChannel, affineStatus['reason']))
+            if bsplineStatus is not None and bsplineStatus['source'] == 'fit':
+                line += (', bspline: %d/%d samples, up to %.2f px at the '
+                         'border' % (bsplineStatus['n_good'],
+                                     bsplineStatus['n_samples'],
+                                     bsplineStatus['max_border_px']))
+            elif bsplineStatus is not None \
+                    and bsplineStatus['source'] == 'identity':
+                line += ('\n  *** BSPLINE NOT FITTED, fov %d channel %d: %s; '
+                         'field left at zero (registered as without '
+                         'bspline_correction). ***'
+                         % (fov, dataChannel, bsplineStatus['reason']))
             # rotation_task: the round angle and the rotation task's verdict
             # on this fov's own first-plane angle, written as rotation_status
             rotationStatus = None
@@ -3400,7 +4273,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     fov, dataChannel, theta, key == referenceStack,
                     roundVerdicts)
             return (key, entry, stackMeasurements, line, flag, status,
-                    rotationStatus, affineInfo, affineStatus)
+                    rotationStatus, affineInfo, affineStatus, bsplineInfo,
+                    bsplineStatus)
 
         stackThreads = max(1, int(self.parameters['stack_num_threads']))
         items = list(stackMembers.items())
@@ -3425,8 +4299,11 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         rotationOf = {}
         affineOf = {}
         affineSamples = []
+        bsplineOf = {}
+        bsplineSamples = []
         for key, _, stackMeasurements, line, flag, status, rotationStatus, \
-                affineInfo, affineStatus in solvedStacks:
+                affineInfo, affineStatus, bsplineInfo, bsplineStatus \
+                in solvedStacks:
             zStatus.append(status)
             rotationOf[status['dataChannel']] = rotationStatus
             measurements.extend(stackMeasurements)
@@ -3445,6 +4322,18 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                         'x_residual_px': np.nan, 'fraction_kept': np.nan,
                         'reasons': 'affine: %s; linear part left at the '
                                    'identity' % affineStatus['reason']})
+            if bsplineStatus is not None:
+                bsplineOf[status['dataChannel']] = bsplineStatus
+                bsplineSamples.extend(
+                    dict(record, fov=fov, dataChannel=status['dataChannel'])
+                    for record in bsplineInfo['samples'])
+                if bsplineStatus['source'] == 'identity':
+                    qcFlags.append({
+                        'fov': fov, 'dataChannel': status['dataChannel'],
+                        'z_residual_um': np.nan, 'y_residual_px': np.nan,
+                        'x_residual_px': np.nan, 'fraction_kept': np.nan,
+                        'reasons': 'bspline: %s; field left at zero'
+                                   % bsplineStatus['reason']})
         if self.parameters['rigid_walk_confirm'] and walkRecords is not None:
             # a far first walk plane either overruled the 2D answer (confirmed)
             # or was thrown away as a ghost (rejected); both are worth a look
@@ -3516,9 +4405,9 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 rigidY, rigidX = self._to_moving_frame(
                     rigidY, rigidX, roundAngles[dataChannel])
             coefficients[dataChannel] = {
-                'z': np.zeros(zOrder + 1),
-                'y': np.r_[np.zeros(xyOrder), rigidY],
-                'x': np.r_[np.zeros(xyOrder), rigidX],
+                'z': self._curve_zero(zOrder),
+                'y': self._curve_constant(rigidY, xyOrder),
+                'x': self._curve_constant(rigidX, xyOrder),
                 'rigid_y': rigidY, 'rigid_x': rigidX}
             if roundAngles is not None:
                 coefficients[dataChannel]['theta'] = roundAngles[dataChannel]
@@ -3528,13 +4417,27 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     'source': 'rigid_only', 'fitted': False, 'n_samples': 0,
                     'n_good': 0, 'reason': '', 'samples': [],
                     'coefficients': {
-                        name: np.zeros(int(self.parameters[
-                            'affine_polynomial_order']) + 1)
+                        name: self._curve_zero(int(self.parameters[
+                            'affine_polynomial_order']))
                         for name in self._AFFINE_ELEMENTS}}
                 coefficients[dataChannel]['affine'] = \
                     rigidOnlyAffine['coefficients']
                 affineOf[dataChannel] = self._affine_status_row(
                     fov, dataChannel, rigidOnlyAffine,
+                    self.dataSet.get_z_positions())
+            if self.parameters['bspline_correction']:
+                order = int(self.parameters['bspline_polynomial_order'])
+                rigidOnlyBspline = {
+                    'source': 'rigid_only', 'fitted': False, 'n_samples': 0,
+                    'n_good': 0, 'reason': '', 'samples': [],
+                    'coefficients': {
+                        axis: [self._curve_zero(order)
+                               for _ in range(self._bspline_count())]
+                        for axis in ('x', 'y')}}
+                coefficients[dataChannel]['bspline'] = \
+                    rigidOnlyBspline['coefficients']
+                bsplineOf[dataChannel] = self._bspline_status_row(
+                    fov, dataChannel, rigidOnlyBspline,
                     self.dataSet.get_z_positions())
             print('fov %d channel %d: rigid only (%.2f, %.2f), no 3D warp '
                   'fitted' % (fov, dataChannel, rigidY, rigidX), flush=True)
@@ -3645,6 +4548,42 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             self.dataSet.save_dataframe_to_csv(
                 pd.DataFrame(affineSamples, columns=sampleColumns),
                 'affine_samples', self.get_analysis_name(), resultIndex=fov,
+                subdirectory='transformations', index=False)
+
+        if self.parameters['bspline_correction']:
+            # as affine_correction's tables: bspline_fit_status per data
+            # channel, bspline_samples per measured stack and sample depth
+            bsplineRows = []
+            for key, members in stackMembers.items():
+                owner = members[0][0]
+                for dataChannel, _, _ in members:
+                    bsplineRows.append(dict(bsplineOf[owner],
+                                            dataChannel=dataChannel,
+                                            owner_channel=owner))
+            for dataChannel, _, _ in rigidOnlyMembers:
+                bsplineRows.append(dict(bsplineOf[dataChannel],
+                                        owner_channel=dataChannel))
+            self.dataSet.save_dataframe_to_csv(
+                pd.DataFrame(bsplineRows, columns=[
+                    'fov', 'dataChannel', 'owner_channel', 'n_samples',
+                    'n_good', 'fitted', 'source', 'reason', 'depth_fit',
+                    'z_min_good_um', 'z_max_good_um', 'kept_fraction',
+                    'residual_px', 'max_border_px'])
+                .sort_values('dataChannel'),
+                'bspline_fit_status', self.get_analysis_name(),
+                resultIndex=fov, subdirectory='transformations', index=False)
+            count = self._bspline_count()
+            sampleColumns = (
+                ['fov', 'dataChannel', 'zPos', 'plane_index', 'ok', 'reason',
+                 'n_measured', 'n_usable', 'n_used', 'spread_px', 'rms_px',
+                 'edf', 'kept_fraction', 'frame_shift_y', 'frame_shift_x',
+                 'tile_shift_y', 'tile_shift_x', 'centroid_y', 'centroid_x',
+                 'centre_shift_y', 'centre_shift_x']
+                + ['gx_%d' % k for k in range(count)]
+                + ['gy_%d' % k for k in range(count)])
+            self.dataSet.save_dataframe_to_csv(
+                pd.DataFrame(bsplineSamples, columns=sampleColumns),
+                'bspline_samples', self.get_analysis_name(), resultIndex=fov,
                 subdirectory='transformations', index=False)
 
         self._save_results(fov, coefficients, measurements)
