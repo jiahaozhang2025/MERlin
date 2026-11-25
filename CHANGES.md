@@ -433,7 +433,9 @@ Opt-in tasks; nothing changes unless an analysis lists them
     xy, linear part, field coefficients) a cubic B-spline with
     `depth_spline_intervals` intervals and a GCV-chosen second-difference
     penalty (a line unless the samples call for more), same robust trimming;
-    coefficient columns `<name>_s<k>`.
+    coefficient columns `<name>_s<k>`. `z_depth_fit`, `xy_depth_fit`,
+    `affine_depth_fit`, `bspline_depth_fit` (absent = `depth_fit`) choose per
+    curve. Splines are local: at the stack ends they follow the last samples.
   - `z_fit_status_<fov>.csv`, `z_neighbor_substitutions.csv`, `write_qc_table`:
     QC outputs.
   - `stack_num_threads`, `per_z_slice_num_threads`, `plane_cache_size`:

@@ -358,13 +358,14 @@ class SplineDepthTests(unittest.TestCase):
         line = 0.4 + 0.05 * z
         values = line + rng.normal(0, 0.02, len(z))
         values[7] += 3.0                       # one failed sample
-        curve, kept = task._robust_curvefit(z, values, 1)
+        curve, kept = task._robust_curvefit('z', z, values, 1)
         self.assertFalse(kept[7])
-        np.testing.assert_allclose(task._curve_eval(curve, z), line,
+        np.testing.assert_allclose(task._curve_eval('z', curve, z), line,
                                    atol=0.03)
         # a constant curve is every coefficient equal to the constant
         np.testing.assert_allclose(
-            task._curve_eval(task._curve_constant(2.5, 1), z), 2.5)
+            task._curve_eval('z', task._curve_constant('z', 2.5, 1), z),
+            2.5)
 
     def test_finalize_substitutes_spline_z(self):
         dataSet = _DataSet(fovs=(0, 1))
@@ -395,6 +396,98 @@ class SplineDepthTests(unittest.TestCase):
         np.testing.assert_allclose(
             after[after.dataChannel == 1].z_offset.to_numpy(),
             donor[donor.dataChannel == 1].z_offset.to_numpy(), atol=1e-6)
+
+
+class PerCurveDepthFitTests(unittest.TestCase):
+    """z_depth_fit / xy_depth_fit / affine_depth_fit / bspline_depth_fit:
+    each curve kind polynomial or spline on its own (absent = depth_fit)."""
+
+    def test_overrides_equal_the_global_switch(self):
+        both = run(depth_fit='pspline', bspline_correction=True)
+        each = run(bspline_correction=True, z_depth_fit='pspline',
+                   xy_depth_fit='pspline', affine_depth_fit='pspline',
+                   bspline_depth_fit='pspline')
+        pd.testing.assert_frame_equal(both.get_transformation_table(0),
+                                      each.get_transformation_table(0))
+        pd.testing.assert_frame_equal(both.get_polynomial_coefficients(0),
+                                      each.get_polynomial_coefficients(0))
+
+    def test_polynomial_overrides_equal_the_default(self):
+        plain = run(bspline_correction=True)
+        each = run(bspline_correction=True, depth_fit='pspline',
+                   z_depth_fit='polynomial', xy_depth_fit='polynomial',
+                   bspline_depth_fit='polynomial')
+        pd.testing.assert_frame_equal(plain.get_transformation_table(0),
+                                      each.get_transformation_table(0))
+
+    def test_field_polynomial_z_spline(self):
+        task = run(bspline_correction=True, z_depth_fit='pspline')
+        coeff = task.get_polynomial_coefficients(0)
+        self.assertIn('z_s0', coeff.columns)
+        self.assertNotIn('z_c0', coeff.columns)
+        for name in ('y', 'x', 'bspline_y3'):
+            self.assertIn('%s_c0' % name, coeff.columns)
+            self.assertNotIn('%s_s0' % name, coeff.columns)
+        status = task.get_bspline_fit_status(0)
+        self.assertTrue((status.depth_fit[status.fitted] == 'polynomial')
+                        .all())
+        for zIndex in range(2, NPLANES - 2):
+            error = mapping_error(task, zIndex)
+            self.assertLess(error.max(), 0.3, (zIndex, error.round(2)))
+
+    def test_field_spline_rest_polynomial(self):
+        task = run(bspline_correction=True, bspline_depth_fit='pspline')
+        coeff = task.get_polynomial_coefficients(0)
+        self.assertIn('bspline_y3_s0', coeff.columns)
+        for name in ('z', 'y', 'x'):
+            self.assertIn('%s_c0' % name, coeff.columns)
+        status = task.get_bspline_fit_status(0)
+        self.assertTrue((status.depth_fit[status.fitted] == 'pspline').all())
+        for zIndex in range(2, NPLANES - 2):
+            error = mapping_error(task, zIndex)
+            self.assertLess(error.max(), 0.3, (zIndex, error.round(2)))
+
+    def test_bad_override_refused(self):
+        for kind in ('z', 'xy', 'affine', 'bspline'):
+            with self.assertRaises(ValueError):
+                FiducialPolynomialWarp3D(_DataSet(), dict(
+                    PARAMETERS, **{'%s_depth_fit' % kind: 'cubic'}),
+                    'PolyWarp')
+        task = FiducialPolynomialWarp3D(_DataSet(), dict(PARAMETERS),
+                                        'PolyWarp')
+        self.assertNotIn('z_depth_fit', task.parameters)
+        with self.assertRaises(ValueError):
+            task._depth_fit_of('stretch')
+
+    def test_finalize_substitutes_spline_z_only(self):
+        dataSet = _DataSet(fovs=(0, 1))
+        params = dict(PARAMETERS, z_depth_fit='pspline',
+                      z_neighbor_min_donors=1, z_neighbor_min_samples=3,
+                      z_neighbor_rings_um=[150.0])
+        task = FiducialPolynomialWarp3D(dataSet, params, 'PolyWarp')
+        dataSet.tasks['PolyWarp'] = task
+        measure = task._measure_z_offsets
+
+        def failing(fov, dataChannel, *args, **kwargs):
+            z, offset, score, ceiling = measure(fov, dataChannel, *args,
+                                                **kwargs)
+            if fov == 1 and dataChannel == 1:
+                score = np.zeros_like(score)
+            return z, offset, score, ceiling
+
+        task._measure_z_offsets = failing
+        with contextlib.redirect_stdout(io.StringIO()):
+            task._run_analysis(0)
+            task._run_analysis(1)
+            task.finalize()
+        after = task.get_transformation_table(1)
+        donor = task.get_transformation_table(0)
+        np.testing.assert_allclose(
+            after[after.dataChannel == 1].z_offset.to_numpy(),
+            donor[donor.dataChannel == 1].z_offset.to_numpy(), atol=1e-6)
+        coeff = task.get_polynomial_coefficients(1)
+        self.assertIn('z_s0', coeff.columns)
+        self.assertIn('y_c0', coeff.columns)
 
 
 if __name__ == '__main__':

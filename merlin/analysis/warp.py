@@ -1070,6 +1070,13 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
     *_polynomial_order options are not used. The coefficient tables then hold
     <name>_s<k> (basis k) instead of <name>_c<k> (power k), and finalize()'s
     neighbour substitution refits the donors' median curve as a spline.
+    z_depth_fit, xy_depth_fit, affine_depth_fit and bspline_depth_fit
+    (absent = depth_fit) set the kind per curve, e.g. the frame B-spline
+    with polynomial depth curves but z as a spline; each curve then uses its
+    own kind everywhere above (fit, evaluation, columns, neighbour refit).
+    A penalised spline is local, so at the stack ends it follows the last few
+    samples and extrapolates their slope (field hooks of several px at the
+    end planes); polynomials are held by every sample.
 
     RIGID WALK CONFIRMATION (rigid_walk_confirm, default off). The walk's
     first plane is searched wide, so that it can overrule a bad 2D frame. On
@@ -1547,6 +1554,13 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             self.parameters['depth_fit'] = 'polynomial'
         if self.parameters['depth_fit'] not in ('polynomial', 'pspline'):
             raise ValueError("depth_fit must be 'polynomial' or 'pspline'")
+        # per-curve overrides, read where used (absent or null = depth_fit),
+        # so a task saved before they existed reloads unchanged
+        for kind in self._CURVE_KINDS:
+            value = self.parameters.get('%s_depth_fit' % kind)
+            if value is not None and value not in ('polynomial', 'pspline'):
+                raise ValueError("%s_depth_fit must be 'polynomial' or "
+                                 "'pspline' (or absent: depth_fit)" % kind)
         if 'depth_spline_intervals' not in self.parameters:
             self.parameters['depth_spline_intervals'] = 12
         if 'depth_spline_gcv_gamma' not in self.parameters:
@@ -1812,8 +1826,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         if shiftCoefficients is None:
             return rigidY, rigidX
         yCoefficients, xCoefficients = shiftCoefficients
-        return (float(self._curve_eval(yCoefficients, float(zPosition))),
-                float(self._curve_eval(xCoefficients, float(zPosition))))
+        return (float(self._curve_eval('xy', yCoefficients, float(zPosition))),
+                float(self._curve_eval('xy', xCoefficients, float(zPosition))))
 
     def _zncc(self, first: np.ndarray, second: np.ndarray) -> float:
         """Normalised cross-correlation over the jointly non-zero pixels."""
@@ -1947,14 +1961,25 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         return np.polyfit(z[kept], values[kept], order), kept
 
     # ---- depth curves: polynomial (default) or penalised spline ----------
-    # Every curve in depth (z offset, xy shift, the linear part's elements,
-    # the frame B-spline's coefficients) is fitted, evaluated, stored and
-    # re-fitted through these, so depth_fit switches all of them at once. A
-    # curve is a coefficient array: np.polyval order for 'polynomial', the
-    # spline coefficients over _depth_domain() for 'pspline'.
+    # Every curve in depth is fitted, evaluated, stored and re-fitted through
+    # these, with its kind: 'z' (z offset), 'xy' (xy shift), 'affine' (the
+    # linear part's elements) or 'bspline' (the frame B-spline's
+    # coefficients). Each kind is a polynomial or a spline by its
+    # <kind>_depth_fit option, else by depth_fit. A curve is a coefficient
+    # array: np.polyval order for 'polynomial', the spline coefficients over
+    # _depth_domain() for 'pspline'.
 
-    def _spline_depth(self) -> bool:
-        return self.parameters['depth_fit'] == 'pspline'
+    _CURVE_KINDS = ('z', 'xy', 'affine', 'bspline')
+
+    def _depth_fit_of(self, kind: str) -> str:
+        """'polynomial' or 'pspline' for curves of this kind."""
+        if kind not in self._CURVE_KINDS:
+            raise ValueError('unknown depth curve kind %r' % (kind,))
+        value = self.parameters.get('%s_depth_fit' % kind)
+        return self.parameters['depth_fit'] if value is None else value
+
+    def _spline_depth(self, kind: str) -> bool:
+        return self._depth_fit_of(kind) == 'pspline'
 
     def _depth_domain(self):
         """(lo, hi): every depth a curve is evaluated at -- the image planes
@@ -1978,25 +2003,26 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         return bspline_basis(z, lo, hi,
                              int(self.parameters['depth_spline_intervals']))
 
-    def _curve_size(self, order: int) -> int:
-        if self._spline_depth():
+    def _curve_size(self, kind: str, order: int) -> int:
+        if self._spline_depth(kind):
             return int(self.parameters['depth_spline_intervals']) + 3
         return int(order) + 1
 
-    def _curve_zero(self, order: int) -> np.ndarray:
-        return np.zeros(self._curve_size(order))
+    def _curve_zero(self, kind: str, order: int) -> np.ndarray:
+        return np.zeros(self._curve_size(kind, order))
 
-    def _curve_constant(self, value: float, order: int) -> np.ndarray:
+    def _curve_constant(self, kind: str, value: float,
+                        order: int) -> np.ndarray:
         """The constant curve: for a spline every coefficient is the value
         (the basis sums to 1)."""
-        if self._spline_depth():
-            return np.full(self._curve_size(order), float(value))
+        if self._spline_depth(kind):
+            return np.full(self._curve_size(kind, order), float(value))
         return np.r_[np.zeros(int(order)), float(value)]
 
-    def _curve_eval(self, coefficients, z):
+    def _curve_eval(self, kind: str, coefficients, z):
         """The curve at depth(s) z (a float for a scalar z)."""
         scalar = np.ndim(z) == 0
-        if self._spline_depth():
+        if self._spline_depth(kind):
             values = self._depth_basis(np.atleast_1d(z)) @ np.asarray(
                 coefficients, dtype=float)
             return float(values[0]) if scalar else values
@@ -2008,13 +2034,13 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         # the trimming needs slack on top
         return 4
 
-    def _robust_curvefit(self, z: np.ndarray, values: np.ndarray, order: int,
-                         usable=None):
+    def _robust_curvefit(self, kind: str, z: np.ndarray, values: np.ndarray,
+                         order: int, usable=None):
         """_robust_polyfit for the task's depth curves: the polynomial fit
         itself for 'polynomial'; for 'pspline' the same iterative sigma
         trimming around a GCV-penalised spline. Returns (coefficients,
         kept)."""
-        if not self._spline_depth():
+        if not self._spline_depth(kind):
             return self._robust_polyfit(z, values, order, usable)
         z = np.asarray(z, dtype=float)
         values = np.asarray(values, dtype=float)
@@ -2023,8 +2049,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             finite &= np.asarray(usable, dtype=bool)
         minPoints = self._spline_minimum_points()
         if finite.sum() < minPoints:
-            return self._curve_zero(order), finite
-        count = self._curve_size(order)
+            return self._curve_zero(kind, order), finite
+        count = self._curve_size(kind, order)
         penalty = second_difference_penalty(count)
         gamma = float(self.parameters['depth_spline_gcv_gamma'])
 
@@ -2051,31 +2077,32 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             kept = finite
         return fit(kept), kept
 
-    def _refit_curve(self, z: np.ndarray, values: np.ndarray,
+    def _refit_curve(self, kind: str, z: np.ndarray, values: np.ndarray,
                      order: int) -> np.ndarray:
         """A curve through a densely given curve (finalize()'s pointwise
         median of donor curves): least squares, no trimming, no penalty."""
-        if self._spline_depth():
+        if self._spline_depth(kind):
             coefficients, *_ = np.linalg.lstsq(self._depth_basis(z), values,
                                                rcond=None)
             return coefficients
         return np.polyfit(z, values, order)
 
-    def _curve_columns(self, prefix: str, coefficients) -> dict:
+    def _curve_columns(self, kind: str, prefix: str, coefficients) -> dict:
         """Coefficient-table columns of one curve: '<prefix>_c<k>' (k = power
         of z) for a polynomial, '<prefix>_s<k>' (k = basis index) for a
         spline."""
-        if self._spline_depth():
+        if self._spline_depth(kind):
             return {'%s_s%d' % (prefix, k): float(v)
                     for k, v in enumerate(coefficients)}
         return {'%s_c%d' % (prefix, k): float(v)
                 for k, v in enumerate(np.asarray(coefficients)[::-1])}
 
-    def _curve_from_row(self, row, prefix: str, order: int) -> np.ndarray:
+    def _curve_from_row(self, kind: str, row, prefix: str,
+                        order: int) -> np.ndarray:
         """The inverse of _curve_columns, from a coefficient-table row."""
-        if self._spline_depth():
+        if self._spline_depth(kind):
             return np.array([float(row['%s_s%d' % (prefix, k)])
-                             for k in range(self._curve_size(order))])
+                             for k in range(self._curve_size(kind, order))])
         return np.array([float(row['%s_c%d' % (prefix, k)])
                          for k in range(int(order), -1, -1)
                          if '%s_c%d' % (prefix, k) in row])
@@ -2504,7 +2531,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
 
         def measure_one(planeIndex):
             zPosition = zPositions[planeIndex]
-            zOffset = float(self._curve_eval(zCoefficients, float(zPosition)))
+            zOffset = float(self._curve_eval('z', zCoefficients, float(zPosition)))
             fixedImage = self._fiducial_plane(0, fov, planeIndex)
             movingImage = self._fiducial_plane_at_z(
                 dataChannel, fov, zPosition + zOffset)
@@ -2557,20 +2584,20 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         rigid_only channel), kept all false and rigidFallback true. rigidY /
         rigidX must be in the frame the samples are in."""
         if not self.parameters['xy_reject_zero_lock']:
-            return (self._robust_curvefit(sampleZ, sampleY, order),
-                    self._robust_curvefit(sampleZ, sampleX, order), False)
+            return (self._robust_curvefit('xy', sampleZ, sampleY, order),
+                    self._robust_curvefit('xy', sampleZ, sampleX, order), False)
         usable = (~np.asarray(zeroLock, dtype=bool)
                   & np.isfinite(sampleZ) & np.isfinite(sampleY)
                   & np.isfinite(sampleX))
-        minimum = self._spline_minimum_points() if self._spline_depth() \
+        minimum = self._spline_minimum_points() if self._spline_depth('xy') \
             else order + 2
         if int(usable.sum()) < minimum:
             nothing = np.zeros(len(sampleZ), bool)
-            return ((self._curve_constant(rigidY, order), nothing),
-                    (self._curve_constant(rigidX, order), nothing.copy()),
+            return ((self._curve_constant('xy', rigidY, order), nothing),
+                    (self._curve_constant('xy', rigidX, order), nothing.copy()),
                     True)
-        return (self._robust_curvefit(sampleZ, sampleY, order, usable),
-                self._robust_curvefit(sampleZ, sampleX, order, usable), False)
+        return (self._robust_curvefit('xy', sampleZ, sampleY, order, usable),
+                self._robust_curvefit('xy', sampleZ, sampleX, order, usable), False)
 
     @staticmethod
     def _row_transform(row):
@@ -2836,7 +2863,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             fixedImage = self._fiducial_plane(0, fov, planeIndex)
             movingImage = self._fiducial_plane_at_z(
                 dataChannel, fov,
-                zPosition + float(self._curve_eval(zCoefficients, zPosition)))
+                zPosition + float(self._curve_eval('z', zCoefficients, zPosition)))
             # a1: the moving plane shifted by the xy pass's own frame shift
             shifted = self._shift_image(movingImage, frameY, frameX)
             record = dict(zPos=zPosition, plane_index=int(planeIndex),
@@ -2900,7 +2927,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         matrices = np.zeros((len(zPositions), 2, 2))
         for (i, j), name in zip(((0, 0), (0, 1), (1, 0), (1, 1)),
                                 self._AFFINE_ELEMENTS):
-            matrices[:, i, j] = self._curve_eval(coefficients[name],
+            matrices[:, i, j] = self._curve_eval('affine', coefficients[name],
                                                  zPositions)
         return matrices
 
@@ -2919,7 +2946,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         samples (the per-sample records, with the fit and the kept flags)
         and, if fitted, centre_y / centre_x (the re-referenced xy samples)."""
         order = int(self.parameters['affine_polynomial_order'])
-        zeros = {name: self._curve_zero(order)
+        zeros = {name: self._curve_zero('affine', order)
                  for name in self._AFFINE_ELEMENTS}
         info = {'source': 'reference', 'fitted': False,
                 'n_samples': 0, 'n_good': 0, 'reason': '',
@@ -2939,7 +2966,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         nGood = int(good.sum())
         # the robust fit needs order + 2 points to trim anything
         minSamples = max(int(self.parameters['affine_min_samples']),
-                         self._spline_minimum_points() if self._spline_depth()
+                         self._spline_minimum_points() if self._spline_depth('affine')
                          else order + 2)
         fitted = nGood >= minSamples
         info.update(source='fit' if fitted else 'identity', fitted=fitted,
@@ -2952,12 +2979,12 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             values = np.array([s['d' + name] for s in samples], dtype=float)
             kept = np.zeros(len(samples), bool)
             if fitted:
-                coefficients[name], goodKept = self._robust_curvefit(
+                coefficients[name], goodKept = self._robust_curvefit('affine', 
                     z[good], values[good], order)
                 kept[np.flatnonzero(good)] = goodKept
             else:
-                coefficients[name] = self._curve_zero(order)
-            fitValues = self._curve_eval(coefficients[name], z)
+                coefficients[name] = self._curve_zero('affine', order)
+            fitValues = self._curve_eval('affine', coefficients[name], z)
             for record, value, isKept in zip(samples, fitValues, kept):
                 record['fit_d' + name] = float(value) if fitted else np.nan
                 record['kept_d' + name] = bool(isKept)
@@ -3170,7 +3197,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             fixedImage = self._fiducial_plane(0, fov, planeIndex)
             movingImage = self._fiducial_plane_at_z(
                 dataChannel, fov,
-                zPosition + float(self._curve_eval(zCoefficients, zPosition)))
+                zPosition + float(self._curve_eval('z', zCoefficients, zPosition)))
             # b1: the moving plane shifted by the xy pass's own frame shift
             shifted = self._shift_image(movingImage, frameY, frameX)
             record = dict(zPos=zPosition, plane_index=int(planeIndex),
@@ -3245,7 +3272,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         """(n, count) coefficients of one component of the field at each
         depth, from its per-coefficient curves."""
         zPositions = np.asarray(zPositions, dtype=float)
-        return np.column_stack([self._curve_eval(curve, zPositions)
+        return np.column_stack([self._curve_eval('bspline', curve, zPositions)
                                 for curve in curves]) \
             if len(curves) else np.zeros((len(zPositions), 0))
 
@@ -3258,7 +3285,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         coefficients = {'x': [curve per coefficient], 'y': [...]}."""
         order = int(self.parameters['bspline_polynomial_order'])
         count = self._bspline_count()
-        zeros = {axis: [self._curve_zero(order) for _ in range(count)]
+        zeros = {axis: [self._curve_zero('bspline', order) for _ in range(count)]
                  for axis in ('x', 'y')}
         info = {'source': 'reference', 'fitted': False,
                 'n_samples': 0, 'n_good': 0, 'reason': '',
@@ -3275,7 +3302,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         good = np.array([bool(s['ok']) for s in samples], dtype=bool)
         nGood = int(good.sum())
         minSamples = max(int(self.parameters['bspline_min_samples']),
-                         self._spline_minimum_points() if self._spline_depth()
+                         self._spline_minimum_points() if self._spline_depth('bspline')
                          else order + 2)
         fitted = nGood >= minSamples
         info.update(source='fit' if fitted else 'identity', fitted=fitted,
@@ -3291,13 +3318,13 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             for k in range(count):
                 values = np.array([s['g%s_%d' % (axis, k)] for s in samples],
                                   dtype=float)
-                curve, goodKept = self._robust_curvefit(z[good], values[good],
+                curve, goodKept = self._robust_curvefit('bspline', z[good], values[good],
                                                         order)
                 coefficients[axis].append(curve)
                 kept = np.zeros(len(samples), bool)
                 kept[np.flatnonzero(good)] = goodKept
                 keptCount += kept
-                fitValues = self._curve_eval(curve, z)
+                fitValues = self._curve_eval('bspline', curve, z)
                 residuals.append(np.median(np.abs(values[kept]
                                                   - fitValues[kept])))
         for record, n in zip(samples, keptCount):
@@ -3333,7 +3360,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                'n_samples': info['n_samples'], 'n_good': info['n_good'],
                'fitted': bool(info['fitted']), 'source': info['source'],
                'reason': info['reason'],
-               'depth_fit': self.parameters['depth_fit'],
+               'depth_fit': self._depth_fit_of('bspline'),
                'z_min_good_um': np.nan, 'z_max_good_um': np.nan,
                'kept_fraction': np.nan, 'residual_px': np.nan,
                'max_border_px': 0.0}
@@ -3412,17 +3439,18 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             if self.parameters['rotation_task']:
                 row['rotation_radians'] = entry.get('theta', 0.0)
             for name in ('z', 'y', 'x'):
-                row.update(self._curve_columns(name, entry[name]))
+                row.update(self._curve_columns(
+                    'z' if name == 'z' else 'xy', name, entry[name]))
             if self.parameters['affine_correction']:
                 # curves in z of the elements of D = L - I
                 for name in self._AFFINE_ELEMENTS:
-                    row.update(self._curve_columns('affine_d' + name,
+                    row.update(self._curve_columns('affine', 'affine_d' + name,
                                                    entry['affine'][name]))
             if self.parameters['bspline_correction']:
                 # curves in z of the frame B-spline's coefficients
                 for axis in ('x', 'y'):
                     for k, curve in enumerate(entry['bspline'][axis]):
-                        row.update(self._curve_columns(
+                        row.update(self._curve_columns('bspline', 
                             'bspline_%s%d' % (axis, k), curve))
             coefficientRows.append(row)
         self.dataSet.save_dataframe_to_csv(
@@ -3437,9 +3465,9 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             affineHeight, affineWidth = self.dataSet.get_image_dimensions()
         for dataChannel in dataChannels:
             entry = coefficients[dataChannel]
-            zOffset = self._curve_eval(entry['z'], zPositions)
-            shiftY = self._curve_eval(entry['y'], zPositions)
-            shiftX = self._curve_eval(entry['x'], zPositions)
+            zOffset = self._curve_eval('z', entry['z'], zPositions)
+            shiftY = self._curve_eval('xy', entry['y'], zPositions)
+            shiftX = self._curve_eval('xy', entry['x'], zPositions)
             planeTable = pd.DataFrame({
                 'dataChannel': dataChannel,
                 'zIndex': np.arange(len(zPositions)),
@@ -3478,7 +3506,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 for axis in ('x', 'y'):
                     for k, curve in enumerate(entry['bspline'][axis]):
                         columns['bspline_%s_%d' % (axis, k)] = \
-                            self._curve_eval(curve, zPositions)
+                            self._curve_eval('bspline', curve, zPositions)
                 planeTable = pd.concat(
                     [planeTable, pd.DataFrame(columns)], axis=1)
             tableRows.append(planeTable)
@@ -3668,7 +3696,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
 
         def z_curve(fov, dataChannel):
             row = coefficients_of(fov).loc[dataChannel]
-            return self._curve_eval(self._curve_from_row(row, 'z', zOrder),
+            return self._curve_eval('z', self._curve_from_row('z', row, 'z', zOrder),
                                     zPositions)
 
         fitted = {(int(r.fov), int(r.dataChannel)): int(r.n_good)
@@ -3691,11 +3719,11 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             # the leave-one-out validation was run on.
             curve = np.median(np.vstack([z_curve(f, dataChannel)
                                          for f in donors]), axis=0)
-            newPoly = self._refit_curve(zPositions, curve, zOrder)
+            newPoly = self._refit_curve('z', zPositions, curve, zOrder)
             records.append(dict(
                 fov=fov, dataChannel=dataChannel, n_donors=len(donors),
                 ring_um=usedRing, donors=','.join(str(f) for f in sorted(donors)),
-                span_um=float(np.ptp(self._curve_eval(newPoly, zPositions))),
+                span_um=float(np.ptp(self._curve_eval('z', newPoly, zPositions))),
                 coefficients=newPoly))
 
         if not records:
@@ -3709,7 +3737,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         for fov, recs in byFov.items():
             coeff = self.get_polynomial_coefficients(fov).set_index('dataChannel')
             for rec in recs:
-                for column, value in self._curve_columns(
+                for column, value in self._curve_columns('z', 
                         'z', rec['coefficients']).items():
                     coeff.loc[rec['dataChannel'], column] = value
             coeff = coeff.reset_index()
@@ -3751,10 +3779,10 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         byChannel = coeff.set_index('dataChannel')
         for dataChannel in table['dataChannel'].unique():
             row = byChannel.loc[dataChannel]
-            curve = self._curve_from_row(row, 'z', zOrder)
+            curve = self._curve_from_row('z', row, 'z', zOrder)
             select = table['dataChannel'] == dataChannel
             zPos = table.loc[select, 'zPos'].to_numpy(float)
-            offset = self._curve_eval(curve, zPos)
+            offset = self._curve_eval('z', curve, zPos)
             table.loc[select, 'z_offset'] = offset
             table.loc[select, 'zPos_new'] = zPos + offset
         self.dataSet.save_dataframe_to_csv(
@@ -3992,7 +4020,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 fitted = good >= int(self.parameters['z_min_good_samples']
                                      or 0)
                 if fitted:
-                    coefficients, gateKept = self._robust_curvefit(
+                    coefficients, gateKept = self._robust_curvefit('z', 
                         sampleZ[gate], sampleOffset[gate], zOrder)
                     # gateKept indexes the gated subset; lift it back so the
                     # QC table keeps one row per sample and a gated-out
@@ -4004,7 +4032,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     # mean this round falls back to its rigid xy, and
                     # finalize() may replace the curve from the neighbouring
                     # fovs.
-                    coefficients = self._curve_zero(zOrder)
+                    coefficients = self._curve_zero('z', zOrder)
                     kept = np.zeros(len(gate), bool)
                 return good, fitted, coefficients, kept
 
@@ -4141,7 +4169,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 measurements.append(pd.DataFrame({
                     'dataChannel': dataChannel, 'stage': 'z',
                     'zPos': zSampleZ, 'measured': zSampleOffset,
-                    'fitted': self._curve_eval(zCoefficients, zSampleZ),
+                    'fitted': self._curve_eval('z', zCoefficients, zSampleZ),
                     'score': zSampleScore, 'kept': zKept,
                     'on_edge': False}))
                 if firstZ is not None:
@@ -4151,17 +4179,17 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     measurements.append(pd.DataFrame({
                         'dataChannel': dataChannel, 'stage': 'z_first',
                         'zPos': fZ, 'measured': fOffset,
-                        'fitted': self._curve_eval(fCoefficients, fZ),
+                        'fitted': self._curve_eval('z', fCoefficients, fZ),
                         'score': fScore, 'kept': fKept, 'on_edge': False}))
                 measurements.append(pd.DataFrame({
                     'dataChannel': dataChannel, 'stage': 'y',
                     'zPos': xySampleZ, 'measured': xySampleY,
-                    'fitted': self._curve_eval(yCoefficients, xySampleZ),
+                    'fitted': self._curve_eval('xy', yCoefficients, xySampleZ),
                     'score': xySnr, 'kept': yKept, 'on_edge': xyEdge}))
                 measurements.append(pd.DataFrame({
                     'dataChannel': dataChannel, 'stage': 'x',
                     'zPos': xySampleZ, 'measured': xySampleX,
-                    'fitted': self._curve_eval(xCoefficients, xySampleZ),
+                    'fitted': self._curve_eval('xy', xCoefficients, xySampleZ),
                     'score': xySnr, 'kept': xKept, 'on_edge': xyEdge}))
                 if zeroGuard:
                     # xy_reject_zero_lock: which xy samples were dropped as
@@ -4171,8 +4199,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     measurements[-2]['zero_lock'] = xyLock
                     measurements[-1]['zero_lock'] = xyLock
 
-            residualY = xySampleY - self._curve_eval(yCoefficients, xySampleZ)
-            residualX = xySampleX - self._curve_eval(xCoefficients, xySampleZ)
+            residualY = xySampleY - self._curve_eval('xy', yCoefficients, xySampleZ)
+            residualX = xySampleX - self._curve_eval('xy', xCoefficients, xySampleZ)
             if zeroGuard:
                 # a zero-shift lock is not a measurement: the residual is the
                 # remaining samples' (NaN if none), while the kept fraction
@@ -4180,7 +4208,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 residualY = residualY[~xyLock]
                 residualX = residualX[~xyLock]
             zResidual = float(np.median(np.abs(
-                zSampleOffset - self._curve_eval(zCoefficients, zSampleZ))))
+                zSampleOffset - self._curve_eval('z', zCoefficients, zSampleZ))))
             yResidual = (float(np.median(np.abs(residualY)))
                          if not zeroGuard or len(residualY) else np.nan)
             xResidual = (float(np.median(np.abs(residualX)))
@@ -4405,9 +4433,9 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 rigidY, rigidX = self._to_moving_frame(
                     rigidY, rigidX, roundAngles[dataChannel])
             coefficients[dataChannel] = {
-                'z': self._curve_zero(zOrder),
-                'y': self._curve_constant(rigidY, xyOrder),
-                'x': self._curve_constant(rigidX, xyOrder),
+                'z': self._curve_zero('z', zOrder),
+                'y': self._curve_constant('xy', rigidY, xyOrder),
+                'x': self._curve_constant('xy', rigidX, xyOrder),
                 'rigid_y': rigidY, 'rigid_x': rigidX}
             if roundAngles is not None:
                 coefficients[dataChannel]['theta'] = roundAngles[dataChannel]
@@ -4417,7 +4445,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     'source': 'rigid_only', 'fitted': False, 'n_samples': 0,
                     'n_good': 0, 'reason': '', 'samples': [],
                     'coefficients': {
-                        name: self._curve_zero(int(self.parameters[
+                        name: self._curve_zero('affine', int(self.parameters[
                             'affine_polynomial_order']))
                         for name in self._AFFINE_ELEMENTS}}
                 coefficients[dataChannel]['affine'] = \
@@ -4431,7 +4459,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     'source': 'rigid_only', 'fitted': False, 'n_samples': 0,
                     'n_good': 0, 'reason': '', 'samples': [],
                     'coefficients': {
-                        axis: [self._curve_zero(order)
+                        axis: [self._curve_zero('bspline', order)
                                for _ in range(self._bspline_count())]
                         for axis in ('x', 'y')}}
                 coefficients[dataChannel]['bspline'] = \
