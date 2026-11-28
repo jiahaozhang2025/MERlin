@@ -222,12 +222,15 @@ def run_with_snakemake(
     # imported here: generating tasks and running them with -t need no
     # snakemake (this snakemake.snakemake() call is the snakemake 7 API)
     import snakemake
-    snakemake.snakemake(snakefilePath, 
+    # latency_wait defaults to 60 s but can be overridden through
+    # snakemakeParameters (passing it both ways raised a duplicate-keyword
+    # TypeError); slow shared filesystems can need longer.
+    snakemakeParameters = {'latency_wait': 60, **snakemakeParameters}
+    snakemake.snakemake(snakefilePath,
                         cores=coreCount,
                         workdir=dataSet.get_snakemake_path(),
-                        stats=snakefilePath + '.stats', 
+                        stats=snakefilePath + '.stats',
                         lock=False,
-                        latency_wait=60,
                         **snakemakeParameters)
 
     if False:

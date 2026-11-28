@@ -745,6 +745,14 @@ class PixelBasedDecoder(object):
         labels = morphology.remove_small_objects(labels, 
                                                 min_size = self.refactorAreaThreshold)
 
+        # If no barcodes survive (e.g. an empty or out-of-tissue FOV), return
+        # neutral values instead of failing on the empty regionprops tables
+        # below: unit scale factors, zero backgrounds, zero barcode counts.
+        if not labels.any():
+            print('*** warning: no barcodes detected while refactoring ***')
+            return (np.ones(self._bitCount), np.zeros(self._bitCount),
+                    np.zeros(self._barcodeCount))
+
         # get props of decoded regions to find the barcode id
         properties = measure.regionprops_table(labels,
                     intensity_image = decodedImage,
