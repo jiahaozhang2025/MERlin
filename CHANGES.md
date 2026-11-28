@@ -436,6 +436,13 @@ Opt-in tasks; nothing changes unless an analysis lists them
     coefficient columns `<name>_s<k>`. `z_depth_fit`, `xy_depth_fit`,
     `affine_depth_fit`, `bspline_depth_fit` (absent = `depth_fit`) choose per
     curve. Splines are local: at the stack ends they follow the last samples.
+  - `xy_zero_lock_keep_px` (default 0, off): With `xy_reject_zero_lock`, a
+    flagged sample within this distance of the line between its nearest
+    unflagged neighbours above and below is kept (a stack that really drifts
+    within reach of zero); `n_xy_zero_lock_kept`, QC `zero_lock_kept`.
+  - `xy_end_hold` (default false): A polynomial xy curve is straight (value and
+    slope) beyond the outermost kept samples; coefficient columns
+    `y_hold_lo/hi`, `x_hold_lo/hi`.
   - `z_fit_status_<fov>.csv`, `z_neighbor_substitutions.csv`, `write_qc_table`:
     QC outputs.
   - `stack_num_threads`, `per_z_slice_num_threads`, `plane_cache_size`:

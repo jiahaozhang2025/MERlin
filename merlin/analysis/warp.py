@@ -1157,6 +1157,29 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
     zero_lock. Off: no sample is tested and the tables are exactly as before
     the option.
 
+    The test takes the rigid offset for where the stack sits. A stack whose
+    xy drifts by a few px over depth can really pass within reach of zero,
+    and its samples there are flagged although they are measurements (they
+    lie within a fraction of a px of their neighbours' line). With
+    xy_zero_lock_keep_px > 0 (default 0, off) a flagged sample is kept when
+    it lies within that distance of the straight line between the nearest
+    unflagged samples above and below it; a block of flags with no unflagged
+    sample beyond it (at an end of the stack) stays dropped. Kept samples
+    count as unflagged everywhere (zero_lock false, fits, residual,
+    n_xy_zero_lock); z_fit_status gains n_xy_zero_lock_kept and the QC table
+    zero_lock_kept.
+
+    END HOLD (xy_end_hold, default off). Beyond the outermost samples its fit
+    kept, a polynomial xy curve otherwise runs on as the polynomial across
+    planes no sample saw (a block of locks or trimmed samples at an end of
+    the stack, which can span tens of um). With the option on it continues
+    there as a straight line with the polynomial's value and slope at the
+    outermost kept sample, separately for y and x. The curve's coefficient
+    row gains y_hold_lo / y_hold_hi and x_hold_lo / x_hold_hi (the kept
+    depth range; -inf / inf for the constant rigid fallback). Spline xy
+    curves (xy_depth_fit 'pspline') are not held: their penalty already
+    continues them straight.
+
     Setting z_polynomial_order and xy_polynomial_order to 1 recovers a linear
     ramp in z; setting them to 0 recovers a rigid offset per round with a
     constant z shift.
@@ -1445,7 +1468,20 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             self.parameters['xy_zero_lock_reach_px'] = 3.0
         if 'xy_zero_lock_min_rigid_px' not in self.parameters:
             self.parameters['xy_zero_lock_min_rigid_px'] = 2.0
-        for name in ('xy_zero_lock_reach_px', 'xy_zero_lock_min_rigid_px'):
+        # xy_zero_lock_keep_px (0 = off): a flagged sample is kept when it
+        # lies within this distance of the straight line between the nearest
+        # unflagged samples above and below it. The lock test takes the rigid
+        # offset for where the stack sits, but a stack whose xy drifts a few
+        # px over depth can really pass within reach of zero, and its flagged
+        # samples there continue their neighbours' line to a fraction of a
+        # px; dropping them leaves the cubic to cross the gap alone, several
+        # px off. A true lock reads ~0 while its neighbours sit where the
+        # stack is. Flagged samples with no unflagged sample beyond them (a
+        # block at an end of the stack) stay dropped.
+        if 'xy_zero_lock_keep_px' not in self.parameters:
+            self.parameters['xy_zero_lock_keep_px'] = 0.0
+        for name in ('xy_zero_lock_reach_px', 'xy_zero_lock_min_rigid_px',
+                     'xy_zero_lock_keep_px'):
             value = self.parameters[name]
             if isinstance(value, (bool, np.bool_)) \
                     or not isinstance(value, (int, float, np.integer,
@@ -1453,6 +1489,16 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     or not np.isfinite(value) or value < 0:
                 raise ValueError('%s must be a number >= 0, not %r'
                                  % (name, value))
+        # xy_end_hold (default false): a polynomial xy curve continues as a
+        # straight line (its value and slope there) beyond the outermost
+        # samples its fit kept, instead of the polynomial running on across
+        # planes no sample saw (a block of locks or trimmed samples at an end
+        # of the stack). Spline xy curves (xy_depth_fit 'pspline') are not
+        # held: their penalty already continues them straight.
+        if 'xy_end_hold' not in self.parameters:
+            self.parameters['xy_end_hold'] = False
+        if not isinstance(self.parameters['xy_end_hold'], (bool, np.bool_)):
+            raise ValueError('xy_end_hold must be true or false')
         # Channels that get a rigid xy offset and NO 3D warp. Empty by
         # default, so nothing changes for a dataset that does not set it.
         if 'rigid_only_channels' not in self.parameters:
@@ -1648,6 +1694,9 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         # (fov, dataChannel) -> angle the moving planes are turned back by
         # while they are measured; empty unless rotation_task is set.
         self._measurementRotation = {}
+        # (fov, dataChannel) -> the flagged xy samples xy_zero_lock_keep_px
+        # kept, from the stack's last xy measurement
+        self._zeroLockKept = {}
         # z_xy_refine: the number of refinement passes. Deliberately not an
         # option; it is an attribute only so the alternative can be
         # re-measured. On stacks whose xy moves by a few px with depth, a
@@ -2017,7 +2066,15 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         (the basis sums to 1)."""
         if self._spline_depth(kind):
             return np.full(self._curve_size(kind, order), float(value))
+        if self._end_held(kind):
+            return np.r_[np.zeros(int(order)), float(value), -np.inf, np.inf]
         return np.r_[np.zeros(int(order)), float(value)]
+
+    def _end_held(self, kind: str) -> bool:
+        """xy_end_hold: polynomial xy curves carry the depth range their fit
+        kept as two trailing entries, (lo, hi), and are straight beyond it."""
+        return (kind == 'xy' and bool(self.parameters.get('xy_end_hold'))
+                and not self._spline_depth('xy'))
 
     def _curve_eval(self, kind: str, coefficients, z):
         """The curve at depth(s) z (a float for a scalar z)."""
@@ -2026,6 +2083,15 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             values = self._depth_basis(np.atleast_1d(z)) @ np.asarray(
                 coefficients, dtype=float)
             return float(values[0]) if scalar else values
+        if self._end_held(kind):
+            coefficients = np.asarray(coefficients, dtype=float)
+            polynomial, (lo, hi) = coefficients[:-2], coefficients[-2:]
+            depth = np.asarray(z, dtype=float)
+            inside = np.clip(depth, lo, hi)
+            values = (np.polyval(polynomial, inside)
+                      + np.polyval(np.polyder(polynomial), inside)
+                      * (depth - inside))
+            return float(values) if scalar else values
         values = np.polyval(coefficients, z)
         return float(values) if scalar else values
 
@@ -2094,8 +2160,16 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         if self._spline_depth(kind):
             return {'%s_s%d' % (prefix, k): float(v)
                     for k, v in enumerate(coefficients)}
-        return {'%s_c%d' % (prefix, k): float(v)
-                for k, v in enumerate(np.asarray(coefficients)[::-1])}
+        coefficients = np.asarray(coefficients, dtype=float)
+        held = {}
+        if self._end_held(kind):
+            held = {'%s_hold_lo' % prefix: float(coefficients[-2]),
+                    '%s_hold_hi' % prefix: float(coefficients[-1])}
+            coefficients = coefficients[:-2]
+        columns = {'%s_c%d' % (prefix, k): float(v)
+                   for k, v in enumerate(coefficients[::-1])}
+        columns.update(held)
+        return columns
 
     def _curve_from_row(self, kind: str, row, prefix: str,
                         order: int) -> np.ndarray:
@@ -2103,9 +2177,13 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         if self._spline_depth(kind):
             return np.array([float(row['%s_s%d' % (prefix, k)])
                              for k in range(self._curve_size(kind, order))])
-        return np.array([float(row['%s_c%d' % (prefix, k)])
-                         for k in range(int(order), -1, -1)
-                         if '%s_c%d' % (prefix, k) in row])
+        curve = np.array([float(row['%s_c%d' % (prefix, k)])
+                          for k in range(int(order), -1, -1)
+                          if '%s_c%d' % (prefix, k) in row])
+        if self._end_held(kind):
+            curve = np.r_[curve, float(row['%s_hold_lo' % prefix]),
+                          float(row['%s_hold_hi' % prefix])]
+        return curve
 
     # ==================================================================
     # tile displacements: FiducialRoundRotation's angle and
@@ -2550,9 +2628,17 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         (measuredZ, measuredY, measuredX, measuredSnr, measuredEdge,
          measuredLock) = (zip(*results) if results
                           else ((), (), (), (), (), ()))
-        return (np.array(measuredZ), np.array(measuredY), np.array(measuredX),
+        measuredZ, measuredY, measuredX = (
+            np.array(measuredZ), np.array(measuredY), np.array(measuredX))
+        # xy_zero_lock_keep_px: flagged samples on their neighbours' line are
+        # measurements, not locks (the last call per stack is the one fitted)
+        measuredLock, lockKept = self._keep_near_zero_locks(
+            measuredZ, measuredY, measuredX,
+            np.array(measuredLock, dtype=bool))
+        self._zeroLockKept[(fov, dataChannel)] = lockKept
+        return (measuredZ, measuredY, measuredX,
                 np.array(measuredSnr), np.array(measuredEdge, dtype=bool),
-                np.array(measuredLock, dtype=bool))
+                measuredLock)
 
     def _is_zero_lock(self, zero, rigidY: float, rigidX: float) -> bool:
         """xy_reject_zero_lock: is an xy sample the camera's fixed pattern?
@@ -2584,8 +2670,10 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         rigid_only channel), kept all false and rigidFallback true. rigidY /
         rigidX must be in the frame the samples are in."""
         if not self.parameters['xy_reject_zero_lock']:
-            return (self._robust_curvefit('xy', sampleZ, sampleY, order),
-                    self._robust_curvefit('xy', sampleZ, sampleX, order), False)
+            return (self._end_hold_of(sampleZ, self._robust_curvefit(
+                        'xy', sampleZ, sampleY, order)),
+                    self._end_hold_of(sampleZ, self._robust_curvefit(
+                        'xy', sampleZ, sampleX, order)), False)
         usable = (~np.asarray(zeroLock, dtype=bool)
                   & np.isfinite(sampleZ) & np.isfinite(sampleY)
                   & np.isfinite(sampleX))
@@ -2596,8 +2684,53 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             return ((self._curve_constant('xy', rigidY, order), nothing),
                     (self._curve_constant('xy', rigidX, order), nothing.copy()),
                     True)
-        return (self._robust_curvefit('xy', sampleZ, sampleY, order, usable),
-                self._robust_curvefit('xy', sampleZ, sampleX, order, usable), False)
+        return (self._end_hold_of(sampleZ, self._robust_curvefit(
+                    'xy', sampleZ, sampleY, order, usable)),
+                self._end_hold_of(sampleZ, self._robust_curvefit(
+                    'xy', sampleZ, sampleX, order, usable)), False)
+
+    def _end_hold_of(self, sampleZ, fit):
+        """xy_end_hold: (coefficients, kept) -> the coefficients with the
+        depth range of the kept samples appended (unbounded if none kept);
+        without the option, fit unchanged."""
+        if not self._end_held('xy'):
+            return fit
+        coefficients, kept = fit
+        depths = np.asarray(sampleZ, dtype=float)[np.asarray(kept, bool)]
+        lo, hi = ((float(depths.min()), float(depths.max())) if len(depths)
+                  else (-np.inf, np.inf))
+        return np.r_[np.asarray(coefficients, dtype=float), lo, hi], kept
+
+    def _keep_near_zero_locks(self, sampleZ, sampleY, sampleX, zeroLock):
+        """xy_zero_lock_keep_px: (locks, kept). kept marks the flagged
+        samples that lie within xy_zero_lock_keep_px of the straight line
+        between the nearest unflagged finite samples above and below them in
+        depth; locks is zeroLock without them. Off (0), or no flagged sample:
+        zeroLock unchanged, kept all false."""
+        lock = np.asarray(zeroLock, dtype=bool).copy()
+        kept = np.zeros(len(lock), bool)
+        reach = float(self.parameters['xy_zero_lock_keep_px'])
+        if reach <= 0 or not lock.any():
+            return lock, kept
+        z = np.asarray(sampleZ, dtype=float)
+        y = np.asarray(sampleY, dtype=float)
+        x = np.asarray(sampleX, dtype=float)
+        finite = np.isfinite(z) & np.isfinite(y) & np.isfinite(x)
+        anchor = np.flatnonzero(~lock & finite)
+        anchor = anchor[np.argsort(z[anchor], kind='stable')]
+        za = z[anchor]
+        for i in np.flatnonzero(lock & finite):
+            below = np.flatnonzero(za < z[i])
+            above = np.flatnonzero(za > z[i])
+            if not len(below) or not len(above):
+                continue
+            j, k = anchor[below[-1]], anchor[above[0]]
+            t = (z[i] - z[j]) / (z[k] - z[j])
+            lineY = y[j] + t * (y[k] - y[j])
+            lineX = x[j] + t * (x[k] - x[j])
+            if np.hypot(y[i] - lineY, x[i] - lineX) <= reach:
+                kept[i] = True
+        return lock & ~kept, kept
 
     @staticmethod
     def _row_transform(row):
@@ -4155,10 +4288,14 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                       'n_gated_out': int(len(zGate) - nGood),
                       'fitted': bool(zFitted),
                       'source': 'fit' if zFitted else 'unfitted'}
+            lockKept = self._zeroLockKept.pop(
+                (fov, dataChannel), np.zeros(len(xySampleZ), bool))
             if zeroGuard:
                 status.update(n_xy_samples=int(len(xySampleZ)),
                               n_xy_zero_lock=int(xyLock.sum()),
                               xy_rigid_fallback=bool(xyRigid))
+                if float(self.parameters['xy_zero_lock_keep_px']) > 0:
+                    status['n_xy_zero_lock_kept'] = int(lockKept.sum())
             if refineStatus is not None:
                 # n_good above is the refined count when z_refined
                 status.update(refineStatus)
@@ -4198,6 +4335,13 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                         frame['zero_lock'] = False
                     measurements[-2]['zero_lock'] = xyLock
                     measurements[-1]['zero_lock'] = xyLock
+                    if float(self.parameters['xy_zero_lock_keep_px']) > 0:
+                        # flagged by the lock test but kept by
+                        # xy_zero_lock_keep_px (zero_lock false on them)
+                        for frame in measurements[:-2]:
+                            frame['zero_lock_kept'] = False
+                        measurements[-2]['zero_lock_kept'] = lockKept
+                        measurements[-1]['zero_lock_kept'] = lockKept
 
             residualY = xySampleY - self._curve_eval('xy', yCoefficients, xySampleZ)
             residualX = xySampleX - self._curve_eval('xy', xCoefficients, xySampleZ)
@@ -4476,6 +4620,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             if self.parameters['xy_reject_zero_lock']:
                 statusRows[-1].update(n_xy_samples=0, n_xy_zero_lock=0,
                                       xy_rigid_fallback=False)
+                if float(self.parameters['xy_zero_lock_keep_px']) > 0:
+                    statusRows[-1]['n_xy_zero_lock_kept'] = 0
             if self.parameters['z_xy_refine']:
                 statusRows[-1].update(n_good_first=0, fitted_first=False,
                                       z_refined=False,
@@ -4499,6 +4645,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         if self.parameters['xy_reject_zero_lock']:
             statusColumns += ['n_xy_samples', 'n_xy_zero_lock',
                               'xy_rigid_fallback']
+            if float(self.parameters['xy_zero_lock_keep_px']) > 0:
+                statusColumns += ['n_xy_zero_lock_kept']
         if self.parameters['z_xy_refine']:
             statusColumns += ['n_good_first', 'fitted_first', 'z_refined',
                               'refine_max_shift_px']
