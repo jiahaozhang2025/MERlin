@@ -428,7 +428,9 @@ Opt-in tasks; nothing changes unless an analysis lists them
     `bspline_x_k/y_k`; `_row_transform` gives a `FieldTransform`;
     `get_crop_transformations()` feeds Decode's adaptive crop; QC
     `bspline_fit_status_<fov>.csv`, `bspline_samples_<fov>.csv`. Not with
-    `affine_correction` or `rotation_task`.
+    `affine_correction` or `rotation_task`. `bspline_channels` (default all)
+    limits the field to the stacks of the listed data channels; the others
+    are registered as without it (status source `not_listed`).
   - `depth_fit` (default `polynomial`): `pspline` makes every curve in depth (z,
     xy, linear part, field coefficients) a cubic B-spline with
     `depth_spline_intervals` intervals and a GCV-chosen second-difference

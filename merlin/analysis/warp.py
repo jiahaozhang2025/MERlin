@@ -1050,6 +1050,12 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
           whole-frame correlation measured; for a linear field this is g at
           the beads' centroid, as in a5 -- before the xy curves are fitted.
 
+    bspline_channels (default unset = every stack) limits the field to the
+    stacks of the listed data channels (names or indices; one listed channel
+    fits its whole stack); the others are not measured for it and are
+    registered exactly as without the option (bspline_fit_status source
+    'not_listed', no flag).
+
     The table gains bspline_intervals, bspline_width, bspline_height and
     bspline_x_k / bspline_y_k (g's coefficients at each plane);
     _row_transform returns a FieldTransform for such a row, get_aligned_image
@@ -1661,6 +1667,24 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             if self.parameters['rotation_task']:
                 raise ValueError('bspline_correction is not implemented with '
                                  'rotation_task')
+        # bspline_channels (default unset = every stack): the data channels
+        # (names or indices) whose fiducial stacks get the frame field; the
+        # other stacks are not measured for it and are registered exactly as
+        # without bspline_correction (field zero, xy samples the whole-frame
+        # shift). The channels of one stack share its field, so listing one
+        # of them fits the whole stack. For testing a per-round field (one
+        # round only) against the field on every round.
+        if 'bspline_channels' not in self.parameters:
+            self.parameters['bspline_channels'] = None
+        channels = self.parameters['bspline_channels']
+        if channels is not None and (
+                not isinstance(channels, (list, tuple))
+                or not all(isinstance(c, str) or (
+                    isinstance(c, (int, np.integer))
+                    and not isinstance(c, (bool, np.bool_)))
+                    for c in channels)):
+            raise ValueError('bspline_channels must be a list of data channel '
+                             'names or indices, not %r' % (channels,))
 
         # Options of the removed per-stack angle, and how an old analysis json
         # or saved task.json that still sets them is read. Dropping them where
@@ -2353,6 +2377,17 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             else:
                 resolved.add(int(entry))
         return resolved
+
+    def _bspline_channel_set(self):
+        """bspline_channels resolved to data channel indices; None = every
+        stack."""
+        requested = self.parameters.get('bspline_channels')
+        if requested is None:
+            return None
+        dataOrganization = self.dataSet.get_data_organization()
+        return {int(dataOrganization.get_data_channel_index(entry))
+                if isinstance(entry, str) else int(entry)
+                for entry in requested}
 
     def _measure_rigid_offsets(self, fov: int, dataChannels=None, walk=None):
         """Rigid xy per data channel, from the 2D fiducial frame or, if
@@ -3411,11 +3446,13 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
 
     def _solve_bspline(self, fov: int, dataChannel: int, onReference: bool,
                        zCoefficients, sampleZ, sampleY, sampleX,
-                       zUnfitted: str = None) -> dict:
+                       zUnfitted: str = None, listed: bool = True) -> dict:
         """bspline_correction for one stack: measure (b1-b3), fit each
         coefficient in depth (b4) and re-reference the xy samples (b5); see
         the class docstring. Arguments and result as _solve_affine's, with
-        coefficients = {'x': [curve per coefficient], 'y': [...]}."""
+        coefficients = {'x': [curve per coefficient], 'y': [...]}. listed
+        false (bspline_channels names none of the stack's channels): not
+        measured, field zero, source 'not_listed'."""
         order = int(self.parameters['bspline_polynomial_order'])
         count = self._bspline_count()
         zeros = {axis: [self._curve_zero('bspline', order) for _ in range(count)]
@@ -3424,6 +3461,10 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                 'n_samples': 0, 'n_good': 0, 'reason': '',
                 'coefficients': zeros, 'samples': []}
         if onReference:
+            return info
+        if not listed:
+            info.update(source='not_listed',
+                        reason='not in bspline_channels, not measured')
             return info
         if zUnfitted is not None:
             info.update(source='identity',
@@ -3663,7 +3704,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         """bspline_correction: one row per data channel -- n_samples /
         n_good (sample depths measured / with a usable field fit), fitted,
         source ('fit', 'identity' = not fitted, field zero, 'reference',
-        'rigid_only'), reason, depth_fit, the depth range of the good
+        'rigid_only', 'not_listed' = left out by bspline_channels, field
+        zero), reason, depth_fit, the depth range of the good
         samples, kept_fraction (median over samples of the share of the
         coefficient curves that kept it), residual_px (the largest median
         |sample - curve| over the coefficients) and max_border_px (the
@@ -4135,6 +4177,7 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         # bspline_correction: likewise, the reference stack's field is zero
         bsplineReference = (dataOrganization.get_fiducial3D_filename(0, fov)
                             if self.parameters['bspline_correction'] else None)
+        bsplineChannels = self._bspline_channel_set()
 
         def solve_stack(item):
             key, members = item
@@ -4249,7 +4292,9 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     zUnfitted=None if zFitted else (
                         '%d of %d z samples passed the gate, min %s'
                         % (nGood, len(zGate),
-                           self.parameters['z_min_good_samples'])))
+                           self.parameters['z_min_good_samples'])),
+                    listed=bsplineChannels is None or any(
+                        member[0] in bsplineChannels for member in members))
                 if bsplineInfo['fitted']:
                     xySampleY, xySampleX = \
                         bsplineInfo['centre_y'], bsplineInfo['centre_x']
