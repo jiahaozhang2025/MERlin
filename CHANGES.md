@@ -431,6 +431,10 @@ Opt-in tasks; nothing changes unless an analysis lists them
     `affine_correction` or `rotation_task`. `bspline_channels` (default all)
     limits the field to the stacks of the listed data channels; the others
     are registered as without it (status source `not_listed`).
+    `bspline_end_hold` (default false) holds the field constant beyond its
+    stack's good-sample depths (coefficient columns `bspline_<axis><k>_hold_lo/hi`)
+    instead of the depth curves running on, which can blow up at the frame
+    border and widen Decode's adaptive crop for the whole fov.
   - `depth_fit` (default `polynomial`): `pspline` makes every curve in depth (z,
     xy, linear part, field coefficients) a cubic B-spline with
     `depth_spline_intervals` intervals and a GCV-chosen second-difference

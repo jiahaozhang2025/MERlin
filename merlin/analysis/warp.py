@@ -1056,6 +1056,16 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
     registered exactly as without the option (bspline_fit_status source
     'not_listed', no flag).
 
+    bspline_end_hold (default off) holds the field constant beyond the depth
+    range of its stack's good samples (bspline_fit_status z_min_good_um /
+    z_max_good_um): every coefficient curve is evaluated at the depth clipped
+    to that range, for the table, the xy samples' re-reference (b5) and the
+    crop. Without it the depth curves run on across planes no sample saw; a
+    spline continues as a line, which over a long gap is the blow-up itself
+    (hundreds of px at the frame border, and Decode's adaptive crop trims the
+    worst border over all stacks and planes from the whole fov). The
+    coefficient columns gain bspline_<axis><k>_hold_lo / _hold_hi.
+
     The table gains bspline_intervals, bspline_width, bspline_height and
     bspline_x_k / bspline_y_k (g's coefficients at each plane);
     _row_transform returns a FieldTransform for such a row, get_aligned_image
@@ -1685,6 +1695,18 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                     for c in channels)):
             raise ValueError('bspline_channels must be a list of data channel '
                              'names or indices, not %r' % (channels,))
+        # bspline_end_hold (default false): the field is held constant beyond
+        # the depth range of its stack's good samples (each coefficient keeps
+        # its value at the outermost good sample depth) instead of its depth
+        # curves running on across planes no sample saw. Where the good
+        # samples end well above the bottom of the stack, the extrapolated
+        # field can reach hundreds of px at the frame border, which Decode's
+        # adaptive crop then trims from the whole fov.
+        if 'bspline_end_hold' not in self.parameters:
+            self.parameters['bspline_end_hold'] = False
+        if not isinstance(self.parameters['bspline_end_hold'],
+                          (bool, np.bool_)):
+            raise ValueError('bspline_end_hold must be true or false')
 
         # Options of the removed per-stack angle, and how an old analysis json
         # or saved task.json that still sets them is read. Dropping them where
@@ -2082,12 +2104,21 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         return int(order) + 1
 
     def _curve_zero(self, kind: str, order: int) -> np.ndarray:
-        return np.zeros(self._curve_size(kind, order))
+        zero = np.zeros(self._curve_size(kind, order))
+        if kind == 'bspline' and self._end_held(kind):
+            # held field curves carry their (lo, hi): unbounded for zero
+            return np.r_[zero, -np.inf, np.inf]
+        return zero
 
     def _curve_constant(self, kind: str, value: float,
                         order: int) -> np.ndarray:
         """The constant curve: for a spline every coefficient is the value
         (the basis sums to 1)."""
+        if kind == 'bspline' and self._end_held(kind):
+            constant = (np.full(self._curve_size(kind, order), float(value))
+                        if self._spline_depth(kind)
+                        else np.r_[np.zeros(int(order)), float(value)])
+            return np.r_[constant, -np.inf, np.inf]
         if self._spline_depth(kind):
             return np.full(self._curve_size(kind, order), float(value))
         if self._end_held(kind):
@@ -2095,19 +2126,32 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         return np.r_[np.zeros(int(order)), float(value)]
 
     def _end_held(self, kind: str) -> bool:
-        """xy_end_hold: polynomial xy curves carry the depth range their fit
-        kept as two trailing entries, (lo, hi), and are straight beyond it."""
-        return (kind == 'xy' and bool(self.parameters.get('xy_end_hold'))
-                and not self._spline_depth('xy'))
+        """Curves that carry a depth range as two trailing entries, (lo, hi).
+        xy_end_hold: polynomial xy curves, straight beyond the samples their
+        fit kept. bspline_end_hold: the field's coefficient curves (spline or
+        polynomial), constant beyond the stack's good field samples."""
+        if kind == 'xy':
+            return (bool(self.parameters.get('xy_end_hold'))
+                    and not self._spline_depth('xy'))
+        if kind == 'bspline':
+            return bool(self.parameters.get('bspline_end_hold'))
+        return False
 
     def _curve_eval(self, kind: str, coefficients, z):
         """The curve at depth(s) z (a float for a scalar z)."""
         scalar = np.ndim(z) == 0
+        if kind == 'bspline' and self._end_held(kind):
+            # bspline_end_hold: evaluated at the depth clipped to (lo, hi),
+            # i.e. constant beyond the good field samples
+            coefficients = np.asarray(coefficients, dtype=float)
+            lo, hi = coefficients[-2], coefficients[-1]
+            coefficients = coefficients[:-2]
+            z = np.clip(np.asarray(z, dtype=float), lo, hi)
         if self._spline_depth(kind):
             values = self._depth_basis(np.atleast_1d(z)) @ np.asarray(
                 coefficients, dtype=float)
             return float(values[0]) if scalar else values
-        if self._end_held(kind):
+        if kind == 'xy' and self._end_held(kind):
             coefficients = np.asarray(coefficients, dtype=float)
             polynomial, (lo, hi) = coefficients[:-2], coefficients[-2:]
             depth = np.asarray(z, dtype=float)
@@ -2139,7 +2183,8 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
             finite &= np.asarray(usable, dtype=bool)
         minPoints = self._spline_minimum_points()
         if finite.sum() < minPoints:
-            return self._curve_zero(kind, order), finite
+            # the bare curve (no held range): callers add their own
+            return np.zeros(self._curve_size(kind, order)), finite
         count = self._curve_size(kind, order)
         penalty = second_difference_penalty(count)
         gamma = float(self.parameters['depth_spline_gcv_gamma'])
@@ -2181,17 +2226,18 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         """Coefficient-table columns of one curve: '<prefix>_c<k>' (k = power
         of z) for a polynomial, '<prefix>_s<k>' (k = basis index) for a
         spline."""
-        if self._spline_depth(kind):
-            return {'%s_s%d' % (prefix, k): float(v)
-                    for k, v in enumerate(coefficients)}
         coefficients = np.asarray(coefficients, dtype=float)
         held = {}
         if self._end_held(kind):
             held = {'%s_hold_lo' % prefix: float(coefficients[-2]),
                     '%s_hold_hi' % prefix: float(coefficients[-1])}
             coefficients = coefficients[:-2]
-        columns = {'%s_c%d' % (prefix, k): float(v)
-                   for k, v in enumerate(coefficients[::-1])}
+        if self._spline_depth(kind):
+            columns = {'%s_s%d' % (prefix, k): float(v)
+                       for k, v in enumerate(coefficients)}
+        else:
+            columns = {'%s_c%d' % (prefix, k): float(v)
+                       for k, v in enumerate(coefficients[::-1])}
         columns.update(held)
         return columns
 
@@ -2199,11 +2245,12 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
                         order: int) -> np.ndarray:
         """The inverse of _curve_columns, from a coefficient-table row."""
         if self._spline_depth(kind):
-            return np.array([float(row['%s_s%d' % (prefix, k)])
-                             for k in range(self._curve_size(kind, order))])
-        curve = np.array([float(row['%s_c%d' % (prefix, k)])
-                          for k in range(int(order), -1, -1)
-                          if '%s_c%d' % (prefix, k) in row])
+            curve = np.array([float(row['%s_s%d' % (prefix, k)])
+                              for k in range(self._curve_size(kind, order))])
+        else:
+            curve = np.array([float(row['%s_c%d' % (prefix, k)])
+                              for k in range(int(order), -1, -1)
+                              if '%s_c%d' % (prefix, k) in row])
         if self._end_held(kind):
             curve = np.r_[curve, float(row['%s_hold_lo' % prefix]),
                           float(row['%s_hold_hi' % prefix])]
@@ -3488,12 +3535,18 @@ class FiducialPolynomialWarp3D(FiducialCorrelationWarp):
         coefficients = {'x': [], 'y': []}
         keptCount = np.zeros(len(samples))
         residuals = []
+        # bspline_end_hold: every coefficient of the stack is held beyond the
+        # same depths, those of its good samples
+        held = ((float(z[good].min()), float(z[good].max()))
+                if self._end_held('bspline') else None)
         for axis in ('x', 'y'):
             for k in range(count):
                 values = np.array([s['g%s_%d' % (axis, k)] for s in samples],
                                   dtype=float)
                 curve, goodKept = self._robust_curvefit('bspline', z[good], values[good],
                                                         order)
+                if held is not None:
+                    curve = np.r_[np.asarray(curve, dtype=float), held]
                 coefficients[axis].append(curve)
                 kept = np.zeros(len(samples), bool)
                 kept[np.flatnonzero(good)] = goodKept
