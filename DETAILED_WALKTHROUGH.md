@@ -101,7 +101,13 @@ throughout, with searches bounded around the expected answer. The rigid offset
 can be refined through the stack (`rigid_plane_search`), and fits with large
 residuals are flagged. When a stack has too few usable bead samples, it
 borrows the curve of the same round from neighbouring FOVs instead of fitting
-noise.
+noise. With `depth_fit` `pspline` (default `polynomial`) every curve in depth
+(z, xy, and the coefficients of the linear part or the field below) is instead
+a penalised cubic spline, a straight line unless the samples call for more;
+`z_depth_fit`, `xy_depth_fit`, `affine_depth_fit` and `bspline_depth_fit`
+choose per curve. A spline is local: at the stack ends it follows the last few
+samples and extrapolates their slope, where a polynomial is held by every
+sample.
 
 *In-plane rotation, one angle per round (`FiducialRoundRotation` with
 `rotation_task`, off by default).* The sample can also turn slightly about the
@@ -189,20 +195,22 @@ remove that either: the centre is aligned and the corners stay off. With the
 option on, each FOV and stack also gets a 2x2 linear part L(z) about the frame
 centre, which may change with depth. It is measured where and how the xy shift
 is. At every depth the xy pass samples, the moving plane is taken at the
-fitted z, turned back by the round angle and shifted by that depth's xy
-sample. Both planes are cut into tiles, as for the round angle, and the tile
-displacements are fitted with a translation and a linear part, weighted by
-tile snr and robustly trimmed. One residual pass on the plane resampled with
-that fit removes the few-percent underestimate of a single fit. Each of L's
-four elements is then fitted as a polynomial in depth, with the same robust
+fitted z, turned back by the round angle (with `rotation_task`) and shifted
+by that depth's xy sample. Both planes are cut into tiles, as for the round
+angle, and the tile displacements are fitted with a translation and a linear
+part, weighted by tile snr and robustly trimmed. One residual pass on the
+plane resampled with that fit removes the few-percent underestimate of a
+single fit. Each of L's four elements is then fitted as a curve in depth
+(a polynomial unless `depth_fit` says otherwise), with the same robust
 trimming as the xy fit. A stack with too few usable samples keeps the identity
 and is registered exactly as without the option, with a flag. So does a stack
 whose z fit failed: its planes would be compared at a zero z curve, so it is
 not measured, and it keeps the identity when `finalize()` gives it the
-neighbours' z curve. The round angle stays the only rotation that is estimated
-for the whole round; L's small rotation part is per FOV and is treated as part
-of the gel's deformation. The option therefore requires `rotation_task`:
-without the round angle, L would also take up the turn of the whole sample.
+neighbours' z curve. With `rotation_task` the round angle stays the only
+rotation that is estimated for the whole round, and L's small rotation part is
+per FOV and is treated as part of the gel's deformation. Without it the planes
+are not turned back and L also takes up the turn of the whole sample, FOV by
+FOV, for datasets whose round angle cannot be measured reliably.
 
 Two details matter when the beads cover only part of the frame, as they often
 do at a sample edge. A tile that beads cover only partly measures the
@@ -223,6 +231,29 @@ about the depth fit (`affine_fit_status` reports it). Each element is fitted
 as a straight line in depth by default: on real stacks, higher orders
 predicted held-out samples no better and extrapolated to the deepest samples
 worse.
+
+*A per-FOV smooth field across the frame that changes with depth
+(`bspline_correction`, off by default).* A gel can also bend across the frame,
+which no linear part removes. With the option on, each FOV and stack instead
+gets a smooth displacement field g(z) over the frame, a cubic tensor B-spline
+with `bspline_intervals` intervals per side, zero at the frame centre. It is
+measured at the same depths and in the same way as the linear part, from
+`bspline_tiles` x `bspline_tiles` tile displacements, but fitted by penalised
+least squares with a smoothness penalty whose weight generalised
+cross-validation picks per sample; heavily penalised, the field is bilinear
+and so still holds every linear map. Each coefficient is then a curve in
+depth, and the xy samples are moved by the field's mean over the frame,
+weighted where the frame correlation's beads are, for the same reason as
+above. A stack with too few usable samples, or whose z fit failed, has no
+field and is registered exactly as without the option. The option is not
+combined with `affine_correction` or `rotation_task`. `bspline_channels`
+limits the field to the stacks of the listed data channels, e.g. to test a
+field on one round against the field on every round. Beyond the depths of a
+stack's good samples the coefficient curves run on across planes no sample
+saw, and over a long gap the field can reach hundreds of pixels at the frame
+border, which Decode's adaptive crop then trims from the whole FOV;
+`bspline_end_hold` holds each coefficient at its value at the outermost good
+sample instead.
 
 *Confirming the rigid walk (`rigid_walk_confirm`, off by default).* The walk
 searches its first plane wide, about zero, so that it can overrule a 2D frame
@@ -273,12 +304,24 @@ fit, as if trimmed. When fewer samples are left than the polynomial needs
 which is what the coverglass beads measured. Otherwise xy is the cubic through
 the kept samples at every depth, also beyond the outermost of them, so where
 most of a stack locks, on glass for example, the cubic can run off beyond the
-kept samples: check the stacks with many locks.
+kept samples: check the stacks with many locks, or set `xy_end_hold` (off by
+default), which continues a polynomial xy curve beyond the outermost kept
+samples as a straight line with the polynomial's value and slope there.
 
-Two additions were tried and removed. Holding xy beyond the outermost kept
-sample changed almost nothing once the fiducial filter kept only the brightest
-pixels (`zero_below_percentile` 99). A larger minimum rigid offset (3.5 px)
-kept near-zero samples that were mostly camera locks.
+The test takes the rigid offset for where the stack sits. A stack whose xy
+drifts by a few pixels with depth can really pass within reach of zero, and its
+samples there are flagged although they are measurements; dropping them leaves
+the cubic to cross the gap alone. With `xy_zero_lock_keep_px` (default 0, off)
+a flagged sample is kept when it lies within that distance of the straight line
+between the nearest unflagged samples above and below it: a true lock reads
+about zero while its neighbours sit where the stack is. A block of flags at an
+end of the stack, with no unflagged sample beyond it, stays dropped.
+
+Two additions were tried and left out of the default. Holding xy at its value
+beyond the outermost kept sample, always on, changed almost nothing once the
+fiducial filter kept only the brightest pixels (`zero_below_percentile` 99);
+`xy_end_hold` is its opt-in, straight-line form. A larger minimum rigid offset
+(3.5 px) kept near-zero samples that were mostly camera locks.
 
 **`CrossFOVCompositeWarp`** (from Lida Cheng). When the stage drifts between
 rounds, part of a FOV's field in a late round was imaged by the neighbouring FOV
