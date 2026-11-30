@@ -14,7 +14,7 @@ Pass it with `-a`, together with your own data organization (`-o`), codebook
     PolyWarp ────┼─> Preprocess ─> Optimize1 ─> Optimize2 ─> Optimize3
                  │                                             │
                  │                                             v
-                 │                     Decode ─> AdaptiveThreshold ─> FilterBarcodes
+                 │       Decode ─> Dedup ─> MoleculeThreshold ─> FilterBarcodes
                  │                                             │
                  └─> Segment ─> CleanBoundaries ─> CombineBoundaries ─> RefineCells
                         │                                      │
@@ -23,11 +23,11 @@ Pass it with `-a`, together with your own data organization (`-o`), codebook
                         └─> SumSignal ─> ExportSumSignals
                         └─> CellMetadata          FilterBarcodes ─> ExportBarcodes
 
-Twenty tasks. Dependencies are declared by `analysis_name`, so renaming a task
-means renaming it in its dependents too. The registration (`PolyWarp`) settings
-were tuned for this kind of acquisition; everything else is a working default to
-adapt, in particular `decon_sigma`, the number of optimize iterations, the
-misidentification rate and all of `Segment`.
+Twenty-one tasks. Dependencies are declared by `analysis_name`, so renaming a
+task means renaming it in its dependents too. The registration (`PolyWarp`)
+settings were tuned for this kind of acquisition; everything else is a working
+default to adapt, in particular `decon_sigma`, the number of optimize
+iterations, `max_z_gap_um`, the misidentification rate and all of `Segment`.
 
 ## Data organization
 
@@ -49,10 +49,13 @@ misidentification rate and all of `Segment`.
   offset is refined by stepping into the bead stack while the correlation
   improves. The first step may move far, to overrule a bad 2D answer; later
   steps are kept close to the running best so the search cannot drift.
-- `rigid_walk_confirm`: Turn it on when the bead field is dense and
-  self-similar, or when `rigid_search_bound` must be wide (hundreds of px). A
-  far first step then has to be confirmed one step deeper, so a ghost peak
-  cannot overrule a correct 2D answer.
+- `rigid_walk_confirm` (on): A far first step has to be confirmed one step
+  deeper, so a ghost peak on a dense, self-similar bead field cannot overrule a
+  correct 2D answer. It matters most when `rigid_search_bound` must be wide
+  (hundreds of px); widen that bound only as far as the stage drift needs.
+- `z_polynomial_order` 1 (the default): z drift is a straight line in depth;
+  in leave-one-out tests on bead stacks, order 1 predicted held-out samples
+  better than order 3 on most stacks. xy stays cubic (`xy_polynomial_order` 3).
 - `rotation_task`: When the sample turns between rounds, give every round one
   angle. Add a `FiducialRoundRotation` task before `PolyWarp`, with the same
   filter, `rigid_*` and `z_search_range` / `z_min_score` settings, and set
@@ -79,19 +82,41 @@ misidentification rate and all of `Segment`.
   is unfitted keep the identity). Without `rotation_task` the linear part
   also takes up the turn of the whole sample. Not accepted by
   `CrossFOVCompositeWarp` either.
-- `z_xy_refine`: Turn it on when `z_fit_status` shows stacks with few good z
-  samples although their xy fits are clean and the beads are bright, typically
-  because the stack's xy moves by a few pixels with depth. z is then sampled
-  at each depth's own xy; `n_good_first` keeps the first pass's count.
-- `xy_reject_zero_lock`: Turn it on when the `measurements` QC table shows xy
-  samples reading (0, 0) in stacks whose rigid offset is a few pixels or more
-  from zero (the camera's fixed pattern on beadless planes). They are then
-  left out of the xy fit; `n_xy_zero_lock` in `z_fit_status` counts them, and
-  `xy_rigid_fallback` marks stacks left with too few samples, which keep their
-  rigid offset at every depth. Elsewhere xy is the cubic through the kept
-  samples, beyond the last of them too (nothing is held), so check stacks with
-  many locks, such as glass FOVs. Stacks within `xy_zero_lock_min_rigid_px` (2)
-  of zero keep all their samples.
+- `bspline_correction`: Turn it on when the misalignment left after the rigid
+  and depth fits varies across the frame in a way a linear part cannot follow
+  (the gel bends). Each FOV and stack then gets a smooth field across the frame
+  (a cubic B-spline, `bspline_intervals` per side) that changes with depth;
+  `bspline_fit_status_<fov>.csv` says which stacks were fitted. Not with
+  `affine_correction` or `rotation_task`, and not with
+  `CrossFOVCompositeWarp`, which reads the registration as a translation.
+  `bspline_channels` limits the field to the listed channels' stacks, e.g.
+  one round to compare against the rest. Check the field at the stack ends:
+  its depth curves run on beyond the stack's good samples and can reach
+  hundreds of px at the frame border, which Decode's adaptive crop then trims
+  from the whole FOV; `bspline_end_hold` holds the field at its value at the
+  outermost good samples instead.
+- `depth_fit` `pspline`: Every curve in depth (z, xy, the linear part's or
+  the field's coefficients) becomes a penalised spline, a straight line unless
+  the samples call for more. `z_depth_fit`, `xy_depth_fit`, `affine_depth_fit`
+  and `bspline_depth_fit` choose per curve. A spline follows the last few
+  samples at the stack ends, so check the end planes; polynomials are held by
+  every sample.
+- `z_xy_refine` (on): z is sampled a second time at each depth's own xy and
+  refitted, and the refined samples are kept unless fewer pass the gate. It
+  rescues stacks whose xy moves by a few pixels with depth, which otherwise
+  show few good z samples in `z_fit_status` although their xy fits are clean
+  and the beads are bright; `n_good_first` keeps the first pass's count.
+- `xy_reject_zero_lock` (on): xy samples that read (0, 0) in stacks whose rigid
+  offset is more than `xy_zero_lock_min_rigid_px` (2) from zero (the camera's
+  fixed pattern on beadless planes) are left out of the xy fit; the
+  `measurements` QC table marks them, `n_xy_zero_lock` in `z_fit_status` counts
+  them, and `xy_rigid_fallback` marks stacks left with too few samples, which
+  keep their rigid offset at every depth. Elsewhere xy is the cubic through the
+  kept samples, beyond the last of them too, so check stacks with many locks,
+  such as glass FOVs, or set `xy_end_hold`, which continues the cubic as a
+  straight line beyond the outermost kept samples. When a stack's xy drifts
+  through zero, `xy_zero_lock_keep_px` (e.g. 1) keeps flagged samples that lie
+  on the line between their unflagged neighbours.
 - `max_z_fit_residual`, `max_xy_fit_residual`, `min_xy_planes_kept`: A wrong
   rigid offset shows up as a large residual of the fit on top of it; such fits
   are listed in `transformations/fit_quality_flags_<fov>.csv`.
@@ -125,6 +150,8 @@ misidentification rate and all of `Segment`.
   `adaptive_crop_channels` and `adaptive_edge_margin` as `Decode`; the scale
   factors are then measured on the pixels Decode decodes
   (`scale_factor_region` `crop`, the default).
+- Optimize does not read Decode's `magnitude_threshold`; its decode pass uses
+  `optimize_magnitude_threshold` (default 1.0, what Optimize has always used).
 - `per_z_slice_num_threads` is the setting that scales, because z planes are
   independent. Leave `torch_num_threads` null so torch is pinned to one thread
   per plane while planes run in parallel.
@@ -143,21 +170,18 @@ rate also falls when calls concentrate on a few abundant genes, so check the
 share of the top genes before reading a low rate as good decoding.
 
 A deep stack images most molecules on several planes, and `Decode` calls each
-of them once per plane. For the target to hold per molecule, merge those
-detections before the threshold:
+of them once per plane. For the target to hold per molecule, `Dedup` merges
+those detections before the threshold (`Decode ─> Dedup ─> MoleculeThreshold
+─> FilterBarcodes`), which is why `remove_z_duplicated_barcodes` is false in
+`Decode` (it would delete detections before they are merged).
+`max_z_gap_um` (0.75) must be at least the plane spacing; at twice the spacing
+or more, a molecule also bridges one plane it was not called on.
+`molecule_features` `sum` forms a molecule's intensity, distance and area from
+all its detections.
 
-    Decode ─> Dedup ─> MoleculeThreshold ─> FilterBarcodes
-
-    {"task": "DeduplicateBarcodes", "module": "merlin.analysis.deduplicate",
-     "analysis_name": "Dedup", "parameters": {"decode_task": "Decode"}}
-    {"task": "GenerateMoleculeAdaptiveThreshold",
-     "module": "merlin.analysis.deduplicate",
-     "analysis_name": "MoleculeThreshold",
-     "parameters": {"decode_task": "Dedup", "run_after_task": "Dedup", ...}}
-
-`MoleculeThreshold` takes `AdaptiveThreshold`'s settings, and
-`FilterBarcodes` takes `"decode_task": "Dedup"` and
-`"adaptive_task": "MoleculeThreshold"`. Set `remove_z_duplicated_barcodes`
-false in `Decode` (it would delete detections before they are merged).
-`max_z_gap_um` (default 0.75) must be at least the plane spacing; at twice
-the spacing or more, a molecule also bridges one plane it was not called on.
+The histogram has 20 bins per axis (the default; the former 199 / 66 / 33
+overfit the blank fraction). A run made with the old bins must pin them before
+it is regenerated. For a thin sample with one plane per molecule, drop `Dedup`,
+replace `MoleculeThreshold` with a `GenerateAdaptiveThreshold`
+(`merlin.analysis.filterbarcodes`, same settings) on `Decode`, and point
+`FilterBarcodes` at `Decode`.

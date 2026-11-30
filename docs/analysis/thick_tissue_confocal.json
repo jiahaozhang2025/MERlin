@@ -4,7 +4,7 @@
     "many z planes, bit rounds on an MHD4 constant-weight-4 codebook, plus a",
     "protein channel on a late imaging round and polyT/DAPI in a separate file.",
     "Task order: GlobalAlign -> PolyWarp -> Preprocess -> Optimize x3 -> Decode ->",
-    "AdaptiveThreshold -> FilterBarcodes, with Segment -> CleanBoundaries ->",
+    "Dedup -> MoleculeThreshold -> FilterBarcodes, with Segment -> CleanBoundaries ->",
     "CombineBoundaries -> RefineCells feeding Partition.",
     "Dependencies are by analysis_name, so rename a task and its dependents too.",
     "The PolyWarp settings were tuned on real data; the rest are working defaults",
@@ -22,7 +22,7 @@
       "task": "FiducialPolynomialWarp3D",
       "module": "merlin.analysis.warp",
       "analysis_name": "PolyWarp",
-      "_comment": "Registration. Registers EVERY channel the dataorganization describes, so a protein channel on a late round needs only a row of its own -- no standalone offset script. See thick_tissue_confocal.md for what each rigid_* setting is for.",
+      "_comment": "Registration. Registers EVERY channel the dataorganization describes, so a protein channel on a late round needs only a row of its own -- no standalone offset script. See thick_tissue_confocal.md for what each setting is for and for the opt-in models (rotation_task, affine_correction, bspline_correction, depth_fit, end holds), which stay off here.",
       "parameters": {
         "highpass_sigma": 3,
         "median_filter": true,
@@ -30,7 +30,7 @@
         "zero_below_percentile": 5,
         "interpolation": "weighted",
         "xy_polynomial_order": 3,
-        "z_polynomial_order": 3,
+        "z_polynomial_order": 1,
         "xy_sample_step": 6,
         "z_sample_step": 16,
         "xy_search_bound": 10,
@@ -40,10 +40,13 @@
         "rigid_snr_ratio": 1.5,
         "rigid_search_bound": 200,
         "rigid_walk_bound": 15,
+        "rigid_walk_confirm": true,
         "rigid_only_channels": [
           "polyT",
           "DAPI"
         ],
+        "z_xy_refine": true,
+        "xy_reject_zero_lock": true,
         "max_z_fit_residual": 0.5,
         "max_xy_fit_residual": 0.5,
         "min_xy_planes_kept": 0.5,
@@ -155,8 +158,7 @@
         "torch_num_threads": null,
         "tiling_num_threads": 1,
         "decode_z_index": null,
-        "remove_z_duplicated_barcodes": true,
-        "z_duplicate_z_threshold": 1,
+        "remove_z_duplicated_barcodes": false,
         "write_decoded_images": true,
         "write_decoded_fovs": [
           0
@@ -167,17 +169,29 @@
       }
     },
     {
-      "task": "GenerateAdaptiveThreshold",
-      "module": "merlin.analysis.filterbarcodes",
-      "analysis_name": "AdaptiveThreshold",
-      "_comment": "Builds the intensity/distance/area histogram the adaptive filter solves against. Runs over all fovs before any filtering happens.",
+      "task": "DeduplicateBarcodes",
+      "module": "merlin.analysis.deduplicate",
+      "analysis_name": "Dedup",
+      "_comment": "Merges a molecule's detections on neighbouring z planes into one row, so the misidentification target below holds per molecule, not per plane. max_z_gap_um must be at least the plane spacing.",
       "parameters": {
         "decode_task": "Decode",
-        "run_after_task": "Decode",
+        "xy_radius_px": 2.0,
+        "max_z_gap_um": 0.75,
+        "molecule_features": "sum"
+      }
+    },
+    {
+      "task": "GenerateMoleculeAdaptiveThreshold",
+      "module": "merlin.analysis.deduplicate",
+      "analysis_name": "MoleculeThreshold",
+      "_comment": "Builds the intensity/distance/area histogram of the molecules that the adaptive filter solves against. 20 bins per axis (the default; 199/66/33 overfit the blank fraction). Runs over all fovs before any filtering happens.",
+      "parameters": {
+        "decode_task": "Dedup",
+        "run_after_task": "Dedup",
         "tolerance": 0.001,
-        "intensity_bins": 199,
-        "distance_bins": 66,
-        "area_bins": 33,
+        "intensity_bins": 20,
+        "distance_bins": 20,
+        "area_bins": 20,
         "threshold_solver_method": "cumulative_bins",
         "intensity_transform": "log10",
         "overshoot_toward_target": true,
@@ -190,8 +204,8 @@
       "analysis_name": "FilterBarcodes",
       "_comment": "Picks the threshold that hits the target blank-based misidentification rate. NOTE: blank rate falls with codeword concentration alone, so also report the top-10 gene share before reading a low rate as good decoding.",
       "parameters": {
-        "decode_task": "Decode",
-        "adaptive_task": "AdaptiveThreshold",
+        "decode_task": "Dedup",
+        "adaptive_task": "MoleculeThreshold",
         "misidentification_rate": 0.05,
         "write_filtered_images": true,
         "write_filtered_fovs": [
