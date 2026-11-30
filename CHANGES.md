@@ -43,9 +43,33 @@ major change was made.
 
 ### Registration (`merlin/analysis/warp.py`)
 
-- `FiducialPolynomialWarp3D` (replaces `FiducialCorrelationWarp3D`): Measures
-  each round's z and xy drift plane by plane on the fiducial bead stack and fits
-  them as polynomials in depth.
+- `FiducialPolynomialWarp3D` (replaces `FiducialCorrelationWarp3D`): Registers
+  every round to the first in three dimensions, per FOV and fiducial stack, for
+  gel-embedded thick samples whose drift changes with depth. Every channel the
+  data organization describes is registered. Options under Minor changes.
+  - Rigid offset from the 2D fiducial frame, refined or overruled by a walk
+    into the bead stack (`rigid_source`, `rigid_walk_confirm`);
+    `rigid_only_channels` keep it at every depth.
+  - Depth drift: z measured plane by plane by correlating the bead stacks, then
+    xy at each corrected depth within a bound of the rigid offset; each a
+    robustly trimmed curve in depth, a polynomial or a penalised spline
+    (`depth_fit`). Weak or railed z samples are dropped, and a stack left with
+    too few takes the same round's z curve from neighbouring FOVs.
+    `z_xy_refine` samples z again at each depth's own xy; `xy_reject_zero_lock`
+    drops xy samples locked on the camera's fixed pattern, and `xy_end_hold`
+    straightens xy beyond the kept samples (all three off by default).
+  - In-plane models, all off by default: one angle per round (`rotation_task`,
+    from `FiducialRoundRotation`); per FOV and stack, either a 2x2 linear part
+    (`affine_correction`) or a smooth B-spline field across the frame
+    (`bspline_correction`), each changing with depth and fitted from tile
+    displacements at the xy sample depths; `bspline_end_hold` holds the field
+    beyond the stack's good samples.
+  - One resampling applies the whole transform. The table keeps
+    `xshift`/`yshift` as the frame centre's displacement and adds each model's
+    columns; Decode's adaptive crop reads the field's displacement at the
+    border. `z_fit_status`, `fit_quality_flags`, `rotation_status`,
+    `affine_fit_status` and `bspline_fit_status` say which stacks were fitted,
+    substituted or flagged.
 - `FiducialRoundRotation` (new task): One in-plane angle per imaging round,
   shared by all FOVs, for PolyWarp's `rotation_task`; the only rotation
   estimate. Per FOV and fiducial stack, a rigid angle on one shallow bead plane
