@@ -31,7 +31,10 @@ of spatial features and barcode data.
 
 See [CHANGES.md](CHANGES.md) for a concise list of major and minor changes from
 the `gpu_decoding` baseline, and [DETAILED_WALKTHROUGH.md](DETAILED_WALKTHROUGH.md)
-for why each major change was made. Example analysis files are in
+for why each major change was made. The 3D registration of thick samples
+(`FiducialDepthWarp3D`) is built from the
+[depthwarp](https://github.com/jiahaozhang2025/depthwarp) package, which is installed
+with MERlin. Example analysis files are in
 [docs/analysis](docs/analysis):
 
 - [confocal](docs/analysis/confocal.md): a complete analysis for a confocal

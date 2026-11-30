@@ -8,7 +8,7 @@ import pandas as pd
 from skimage import transform
 
 from merlin.util import bitregistration as br
-from merlin.analysis import decode, warp
+from merlin.analysis import decode, depth, warp
 from merlin.analysis.rawcalibration import BitAlignedWarp, OptimizeRawCalibration, _check_base_warp, _state_id
 from merlin.util.aberration import RigidChromaticCorrector
 
@@ -157,7 +157,7 @@ class BitRegistrationTests(unittest.TestCase):
             for k, v in change.items():
                 t[k] = v
             return t
-        poly = object.__new__(warp.FiducialPolynomialWarp3D)
+        poly = object.__new__(depth.FiducialDepthWarp3D)
         poly.get_transformation_table = lambda fov: table()
         _check_base_warp(poly, 19, [7, 8])  # channels may differ, planes may not
         for change in [dict(zPos_new=[.2, 1.7, 0.]), dict(xshift=[-2., -2.5, 5.])]:

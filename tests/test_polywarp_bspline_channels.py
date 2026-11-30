@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D bspline_channels: the frame field on chosen
+"""FiducialDepthWarp3D bspline_channels: the frame field on chosen
 stacks only. A listed stack is fitted exactly as with the field on every
 stack; an unlisted one is not measured and is registered exactly as without
 bspline_correction (field zero, xy and z as with the option off).
@@ -14,7 +14,7 @@ import unittest
 
 import numpy as np
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_polywarp_bspline import PARAMETERS, _DataSet, run  # noqa: E402
@@ -64,7 +64,7 @@ class BsplineChannelsTests(unittest.TestCase):
     def test_validated(self):
         for bad in ('1', 1, [True], [1.5], {'a': 1}):
             with self.assertRaises(ValueError, msg=repr(bad)):
-                FiducialPolynomialWarp3D(
+                FiducialDepthWarp3D(
                     _DataSet(), dict(PARAMETERS, bspline_correction=True,
                                      bspline_channels=bad), 'PolyWarp')
 

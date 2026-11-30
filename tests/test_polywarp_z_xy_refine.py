@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D z_xy_refine: z sampled at each depth's own xy.
+"""FiducialDepthWarp3D z_xy_refine: z sampled at each depth's own xy.
 
 The z samples are measured with the moving planes shifted by one xy, the
 rigid offset. When the bead stack's xy moves by a few pixels with depth, the
@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 from skimage import transform
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 
 SIZE = 256
 NPLANES = 40
@@ -185,7 +185,7 @@ def run(refine, stacks=STACKS, twoD=TWO_D, size=SIZE, tasks=None, **extra):
     parameters = dict(PARAMETERS, **extra)
     if refine is not None:
         parameters['z_xy_refine'] = refine
-    task = FiducialPolynomialWarp3D(_DataSet(stacks, twoD, size, tasks),
+    task = FiducialDepthWarp3D(_DataSet(stacks, twoD, size, tasks),
                                     parameters, 'PolyWarp')
     with contextlib.redirect_stdout(io.StringIO()) as out:
         task._run_analysis(0)
@@ -287,7 +287,7 @@ class ZXyRefineTests(unittest.TestCase):
 
     def test_option_must_be_boolean(self):
         with self.assertRaises(ValueError):
-            FiducialPolynomialWarp3D(_DataSet(STACKS, TWO_D),
+            FiducialDepthWarp3D(_DataSet(STACKS, TWO_D),
                                      {'z_xy_refine': 1}, 'PolyWarp')
 
 
@@ -296,7 +296,7 @@ class ZXyRefineKeepsBetterSamplesTests(unittest.TestCase):
     pass the gate; otherwise the first pass stands and nothing changes."""
 
     def run_stubbed(self, refinedScore):
-        task = FiducialPolynomialWarp3D(_DataSet(STACKS, TWO_D), dict(
+        task = FiducialDepthWarp3D(_DataSet(STACKS, TWO_D), dict(
             PARAMETERS, z_xy_refine=True), 'PolyWarp')
         calls = []
         zs = Z[4:-4:3]

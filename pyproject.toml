@@ -34,6 +34,7 @@ dependencies = [
   "numpy>=1.26",
   "opencv-python",
   "pandas",
+  "depthwarp @ git+https://github.com/jiahaozhang2025/depthwarp.git@v0.1.0",
   "pyclustering",
   "python-dotenv",
   "requests",

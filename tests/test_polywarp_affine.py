@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D affine_correction: a per-fov linear part (stretch,
+"""FiducialDepthWarp3D affine_correction: a per-fov linear part (stretch,
 shear and a small rotation) that changes with depth, on top of the round
 angle, or alone without rotation_task.
 
@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 from skimage import transform
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 from merlin.analysis.decode import compute_crop_bounds
 from merlin.analysis.crossfov_composite_warp import CrossFOVCompositeWarp
 
@@ -183,7 +183,7 @@ PARAMETERS = {
 
 
 def make(dataSet, **extra):
-    task = FiducialPolynomialWarp3D(dataSet, dict(PARAMETERS, **extra),
+    task = FiducialDepthWarp3D(dataSet, dict(PARAMETERS, **extra),
                                     'PolyWarp')
     dataSet.tasks['PolyWarp'] = task
     return task
@@ -329,13 +329,13 @@ class AffineRecoveryTests(unittest.TestCase):
     def test_identity_row_gives_the_plain_transform(self):
         row = {'xshift': 3.25, 'yshift': -1.5, 'rotation_radians': 0.002,
                'rotation_center_x': CENTRE[0], 'rotation_center_y': CENTRE[1]}
-        plain = FiducialPolynomialWarp3D._row_transform(row)
-        identity = FiducialPolynomialWarp3D._row_transform(dict(
+        plain = FiducialDepthWarp3D._row_transform(row)
+        identity = FiducialDepthWarp3D._row_transform(dict(
             row, affine_xx=1.0, affine_xy=0.0, affine_yx=0.0, affine_yy=1.0,
             affine_center_x=CENTRE[0], affine_center_y=CENTRE[1]))
         np.testing.assert_array_equal(plain.params, identity.params)
         with self.assertRaises(ValueError):
-            FiducialPolynomialWarp3D._row_transform(dict(
+            FiducialDepthWarp3D._row_transform(dict(
                 row, affine_xx=np.nan, affine_xy=0.0, affine_yx=0.0,
                 affine_yy=1.0, affine_center_x=CENTRE[0],
                 affine_center_y=CENTRE[1]))
@@ -532,7 +532,7 @@ class TilePositionTests(unittest.TestCase):
         task = make(_DataSet(), affine_correction=True)
         errors = {}
         for position in ('centre', 'weighted'):
-            task._affineTilePosition = position
+            task._tilePosition = position
             fit = task._affine_tile_fit(task._filter(fixed).astype(np.float32),
                                         task._filter(moving)
                                         .astype(np.float32))
@@ -557,14 +557,14 @@ class TilePositionTests(unittest.TestCase):
         trueX = float(energy.sum(axis=0) @ np.arange(300)) / energy.sum()
         first = clean + rng.normal(0, 20, clean.shape)
         second = clean + rng.normal(0, 20, clean.shape)
-        signedX, _ = FiducialPolynomialWarp3D._correlation_centroid(
+        signedX, _ = FiducialDepthWarp3D._correlation_centroid(
             first, second)
         clipped = np.maximum(first * second, 0.0)
         clippedX = float(clipped.sum(axis=0) @ np.arange(300)) / clipped.sum()
         self.assertLess(abs(signedX - trueX), 2.0, (signedX, trueX))
         self.assertGreater(abs(clippedX - trueX), 5.0, (clippedX, trueX))
         # no positive correlation weight: no centroid
-        self.assertTrue(np.isnan(FiducialPolynomialWarp3D._correlation_centroid(
+        self.assertTrue(np.isnan(FiducialDepthWarp3D._correlation_centroid(
             first, -second)[0]))
 
 

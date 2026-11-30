@@ -24,7 +24,7 @@ images. Point downstream tasks (partition, exports) at `BitFilter`.
   settings and fov picks instead.
 - **Base warp**: the aligned sampler reads each plane at its own z with one
   transformation per channel. Accepted: `FiducialCorrelationWarp` without
-  `register_3d`, and `FiducialPolynomialWarp3D` whose fit is the same on every
+  `register_3d`, and `FiducialDepthWarp3D` whose fit is the same on every
   plane (`xy_polynomial_order` 0, `z_polynomial_order` 0, `z_search_range` 0).
   A warp that moves with depth is refused at the first fragment.
 - **Aligned tasks**: copy the base Preprocess, Decode, threshold and filter

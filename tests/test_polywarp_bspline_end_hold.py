@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D bspline_end_hold: the frame field held constant
+"""FiducialDepthWarp3D bspline_end_hold: the frame field held constant
 beyond the depth range of its stack's good samples.
 
 Without the option the field's coefficient curves run on across planes no
@@ -15,7 +15,7 @@ import unittest
 
 import numpy as np
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_polywarp_bspline import (  # noqa: E402
@@ -23,7 +23,7 @@ from test_polywarp_bspline import (  # noqa: E402
 
 
 def bare(**extra):
-    return FiducialPolynomialWarp3D(
+    return FiducialDepthWarp3D(
         _DataSet(), dict(PARAMETERS, bspline_correction=True, **extra),
         'PolyWarp')
 

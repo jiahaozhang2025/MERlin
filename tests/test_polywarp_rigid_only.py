@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D with rigid_only_channels.
+"""FiducialDepthWarp3D with rigid_only_channels.
 
 A rigid-only channel skips the depth fit but must still be registered by its
 rigid xy offset. The transformation table (and so get_aligned_image and
@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 from skimage import transform
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 
 Z = np.arange(0.0, 30.0, 0.5)                  # 60 planes, 0.5 um apart
 CHANNELS = [0, 1, 2, 3]
@@ -86,7 +86,7 @@ class _DataSet:
 def run_task(rigidOnly, raw=None):
     """Run one fov through _run_analysis with the measurements stubbed."""
     dataSet = _DataSet(raw)
-    task = FiducialPolynomialWarp3D(
+    task = FiducialDepthWarp3D(
         dataSet, {'rigid_only_channels': rigidOnly}, 'PolyWarp')
 
     def measure_z(fov, dataChannel, rigidY, rigidX):

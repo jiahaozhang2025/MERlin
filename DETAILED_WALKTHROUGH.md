@@ -89,7 +89,7 @@ kept centroids (`barcode_bounds`).
 
 ## Registration
 
-**`FiducialPolynomialWarp3D`** (replaces `FiducialCorrelationWarp3D`). In thick,
+**`FiducialDepthWarp3D`** (replaces `FiducialCorrelationWarp3D`). In thick,
 expanded tissue, the drift between rounds is not one offset: the gel swells
 or shrinks between rounds, so z shifts by an amount that grows with depth, and
 xy drifts by different amounts at different depths. The removed task measured
@@ -108,6 +108,20 @@ a penalised cubic spline, a straight line unless the samples call for more;
 choose per curve. A spline is local: at the stack ends it follows the last few
 samples and extrapolates their slope, where a polynomial is held by every
 sample.
+
+The computations are a separate package,
+[depthwarp](https://github.com/jiahaozhang2025/depthwarp), with one module per step
+(rigid offset, z shift, xy shift, the linear part and the field on one plane
+pair and in depth, the round angle) and the polynomial and spline curves as
+two implementations of the same methods. The registration had grown to most of
+the warp code and is independent of the rest of MERlin; as a package it can be
+tested, versioned and reused on its own, and the per-plane fits work on any
+pair of 2D planes. MERlin keeps its side: the tasks in
+`merlin/analysis/depth.py`, and in `merlin/util/depth.py` the choice of each
+step's curve from the options, the reading of the bead planes and the tables.
+Until 2026-11-30 the task was `FiducialPolynomialWarp3D` in
+`merlin/analysis/warp.py`, which still loads; moving the code changed no
+result.
 
 *In-plane rotation, one angle per round (`FiducialRoundRotation` with
 `rotation_task`, off by default).* The sample can also turn slightly about the

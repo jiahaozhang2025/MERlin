@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D rigid_only_channels, with the REAL measurement code.
+"""FiducialDepthWarp3D rigid_only_channels, with the REAL measurement code.
 
 test_polywarp_rigid_only.py stubs the measurements, so it assumes the premise
 of the rigid-only table fix: that a fitted channel's y/x polynomials are the
@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 from skimage.registration import phase_cross_correlation
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 
 SIZE = 256
 Z = np.arange(48) * 0.5
@@ -137,7 +137,7 @@ class _DataSet:
 
 def run(rigidOnly):
     dataSet = _DataSet()
-    task = FiducialPolynomialWarp3D(dataSet, {
+    task = FiducialDepthWarp3D(dataSet, {
         'rigid_only_channels': list(rigidOnly), 'highpass_sigma': 3,
         'median_filter': False, 'write_aligned_images': False,
         'write_fiducial_images': False, 'z_search_range': 4,

@@ -19,8 +19,8 @@
       "parameters": {}
     },
     {
-      "task": "FiducialPolynomialWarp3D",
-      "module": "merlin.analysis.warp",
+      "task": "FiducialDepthWarp3D",
+      "module": "merlin.analysis.depth",
       "analysis_name": "PolyWarp",
       "_comment": "Registration. Registers EVERY channel the dataorganization describes, so a protein channel on a late round needs only a row of its own. Rigid offset from the 2D frame, z and xy drift in depth, plus a smooth field across the frame per fov and stack (bspline_correction), held beyond each stack's good samples. See confocal.md.",
       "parameters": {

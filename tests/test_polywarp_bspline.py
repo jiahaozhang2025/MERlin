@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D bspline_correction (a smooth field across the
+"""FiducialDepthWarp3D bspline_correction (a smooth field across the
 frame that changes with depth) and depth_fit 'pspline' (penalised spline
 curves in depth instead of polynomials).
 
@@ -19,8 +19,8 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from merlin.analysis import warp
-from merlin.analysis.warp import FiducialPolynomialWarp3D, FieldTransform
+from merlin.analysis.depth import FiducialDepthWarp3D, FieldTransform
+from depthwarp.splines import uniform_knots
 from merlin.analysis.decode import compute_crop_bounds
 
 SHAPE = (512, 512)
@@ -178,7 +178,7 @@ def run(fov=0, dataSet=None, scale=1.0, **extra):
     if dataSet is None and key in _CACHE:
         return _CACHE[key]
     dataSet = dataSet if dataSet is not None else _DataSet(scale=scale)
-    task = FiducialPolynomialWarp3D(dataSet, dict(PARAMETERS, **extra),
+    task = FiducialDepthWarp3D(dataSet, dict(PARAMETERS, **extra),
                                     'PolyWarp')
     dataSet.tasks['PolyWarp'] = task
     with contextlib.redirect_stdout(io.StringIO()):
@@ -287,7 +287,7 @@ class BsplineRecoveryTests(unittest.TestCase):
         # Greville abscissae give exactly the linear map
         intervals = 2
         count = intervals + 3
-        knots = warp._uniform_knots(0.0, SHAPE[1] - 1.0, intervals)
+        knots = uniform_knots(0.0, SHAPE[1] - 1.0, intervals)
         greville = np.array([knots[k + 1:k + 4].mean() for k in range(count)])
         gy, gx = np.meshgrid(greville, greville, indexing='ij')
         D = np.array([[2e-3, -1e-3], [1.5e-3, 3e-3]])
@@ -295,7 +295,7 @@ class BsplineRecoveryTests(unittest.TestCase):
         cy = D[1, 0] * (gx - CX) + D[1, 1] * (gy - CY)
         field = FieldTransform(2.5, -1.25, cx.ravel(), cy.ravel(), intervals,
                                SHAPE[1], SHAPE[0])
-        affine = FiducialPolynomialWarp3D._row_transform(dict(
+        affine = FiducialDepthWarp3D._row_transform(dict(
             xshift=2.5, yshift=-1.25, affine_xx=1 + D[0, 0], affine_xy=D[0, 1],
             affine_yx=D[1, 0], affine_yy=1 + D[1, 1], affine_center_x=CX,
             affine_center_y=CY))
@@ -308,15 +308,15 @@ class BsplineRecoveryTests(unittest.TestCase):
 
     def test_refused_combinations(self):
         with self.assertRaises(ValueError):
-            FiducialPolynomialWarp3D(_DataSet(), dict(
+            FiducialDepthWarp3D(_DataSet(), dict(
                 PARAMETERS, bspline_correction=True, affine_correction=True),
                 'PolyWarp')
         with self.assertRaises(ValueError):
-            FiducialPolynomialWarp3D(_DataSet(), dict(
+            FiducialDepthWarp3D(_DataSet(), dict(
                 PARAMETERS, bspline_correction=True, rotation_task='RoundRot'),
                 'PolyWarp')
         with self.assertRaises(ValueError):
-            FiducialPolynomialWarp3D(_DataSet(), dict(
+            FiducialDepthWarp3D(_DataSet(), dict(
                 PARAMETERS, depth_fit='cubic'), 'PolyWarp')
 
 
@@ -372,7 +372,7 @@ class SplineDepthTests(unittest.TestCase):
         params = dict(PARAMETERS, depth_fit='pspline',
                       z_neighbor_min_donors=1, z_neighbor_min_samples=3,
                       z_neighbor_rings_um=[150.0])
-        task = FiducialPolynomialWarp3D(dataSet, params, 'PolyWarp')
+        task = FiducialDepthWarp3D(dataSet, params, 'PolyWarp')
         dataSet.tasks['PolyWarp'] = task
         measure = task._measure_z_offsets
 
@@ -450,10 +450,10 @@ class PerCurveDepthFitTests(unittest.TestCase):
     def test_bad_override_refused(self):
         for kind in ('z', 'xy', 'affine', 'bspline'):
             with self.assertRaises(ValueError):
-                FiducialPolynomialWarp3D(_DataSet(), dict(
+                FiducialDepthWarp3D(_DataSet(), dict(
                     PARAMETERS, **{'%s_depth_fit' % kind: 'cubic'}),
                     'PolyWarp')
-        task = FiducialPolynomialWarp3D(_DataSet(), dict(PARAMETERS),
+        task = FiducialDepthWarp3D(_DataSet(), dict(PARAMETERS),
                                         'PolyWarp')
         self.assertNotIn('z_depth_fit', task.parameters)
         with self.assertRaises(ValueError):
@@ -464,7 +464,7 @@ class PerCurveDepthFitTests(unittest.TestCase):
         params = dict(PARAMETERS, z_depth_fit='pspline',
                       z_neighbor_min_donors=1, z_neighbor_min_samples=3,
                       z_neighbor_rings_um=[150.0])
-        task = FiducialPolynomialWarp3D(dataSet, params, 'PolyWarp')
+        task = FiducialDepthWarp3D(dataSet, params, 'PolyWarp')
         dataSet.tasks['PolyWarp'] = task
         measure = task._measure_z_offsets
 

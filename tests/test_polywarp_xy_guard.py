@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D xy_zero_lock_keep_px and xy_end_hold: the two
+"""FiducialDepthWarp3D xy_zero_lock_keep_px and xy_end_hold: the two
 guards on a cubic xy curve.
 
 xy_zero_lock_keep_px: the lock test (xy_reject_zero_lock) takes the rigid
@@ -23,7 +23,7 @@ import unittest
 
 import numpy as np
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_polywarp_zero_lock import (  # noqa: E402
@@ -31,7 +31,7 @@ from test_polywarp_zero_lock import (  # noqa: E402
 
 
 def task(**extra):
-    return FiducialPolynomialWarp3D(
+    return FiducialDepthWarp3D(
         _DataSet(), dict(PARAMETERS, xy_reject_zero_lock=True, **extra),
         'PolyWarp')
 
@@ -140,7 +140,7 @@ class EndHoldTests(unittest.TestCase):
 
     def test_option_off_path_and_fallback(self):
         # xy_reject_zero_lock off: every sample fitted, still held
-        on = FiducialPolynomialWarp3D(
+        on = FiducialDepthWarp3D(
             _DataSet(), dict(PARAMETERS, xy_end_hold=True), 'PolyWarp')
         (hy, _), (hx, _), _ = on._fit_xy_samples(
             self.z, self.truth, -self.truth, np.zeros(len(self.z), bool),

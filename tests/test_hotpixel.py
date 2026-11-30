@@ -12,7 +12,7 @@ in the warp / preprocess image path.
   ONE channel only and a defect seen only by a second camera: exactly the
   defects are hot, the one-channel feature is a candidate but not hot, the
   outputs load back, camera_colors keeps the cameras apart;
-- the warps (FiducialPolynomialWarp3D with a z blend and a turned table,
+- the warps (FiducialDepthWarp3D with a z blend and a turned table,
   FiducialCorrelationWarp with and without register_3d): synthetic hot pixels
   in the moving frames are gone after the warp, real one-pixel structure in
   one channel is kept, and without hotPixels (or with an empty map) the image
@@ -38,7 +38,7 @@ from skimage import transform
 from merlin.analysis import hotpixel as hotpixeltask
 from merlin.analysis import preprocess
 from merlin.analysis.warp import FiducialCorrelationWarp
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 from merlin.core import analysistask
 from merlin.core import dataset
 from merlin.util import hotpixel
@@ -490,7 +490,7 @@ def _warps(frames):
     ds.saved['transformation_table', 0] = _table()
     ds.saved['offsets', 0] = _offsets()
     with contextlib.redirect_stdout(io.StringIO()):
-        poly = FiducialPolynomialWarp3D(ds, {}, 'PolyWarp')
+        poly = FiducialDepthWarp3D(ds, {}, 'PolyWarp')
         corr3d = FiducialCorrelationWarp(ds, {'register_3d': True}, 'W3')
         corr2d = FiducialCorrelationWarp(ds, {}, 'W2')
     return {'poly': poly, 'corr3d': corr3d, 'corr2d': corr2d}

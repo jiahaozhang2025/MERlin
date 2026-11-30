@@ -108,7 +108,7 @@ class _Task:
 
 class _Warp:
     """get_aligned_image by DATA CHANNEL, colour from the data organization,
-    as FiducialPolynomialWarp3D does."""
+    as FiducialDepthWarp3D does."""
 
     def __init__(self, org, codebook, raw):
         self.org = org

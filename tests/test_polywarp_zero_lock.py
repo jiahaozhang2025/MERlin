@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D xy_reject_zero_lock: xy samples that lock onto
+"""FiducialDepthWarp3D xy_reject_zero_lock: xy samples that lock onto
 the camera's fixed pattern at zero shift.
 
 Every frame from one camera carries the same fixed pattern, which correlates
@@ -46,7 +46,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 
 SIZE = 256
 NPLANES = 40
@@ -197,7 +197,7 @@ PARAMETERS = {
     'write_fiducial_images': False, 'write_aligned_images': False}
 
 
-class _SpyWarp(FiducialPolynomialWarp3D):
+class _SpyWarp(FiducialDepthWarp3D):
     """Records every xy fit (result and arguments) and every z measurement
     with the shifts it was given (stack_num_threads 1: in order)."""
 
@@ -223,7 +223,7 @@ def run(guard, tasks=None, dataSet=None, taskClass=None, **extra):
     parameters = dict(PARAMETERS, **extra)
     if guard is not None:
         parameters['xy_reject_zero_lock'] = guard
-    task = (taskClass or FiducialPolynomialWarp3D)(
+    task = (taskClass or FiducialDepthWarp3D)(
         dataSet or _DataSet(tasks), parameters, 'PolyWarp')
     with contextlib.redirect_stdout(io.StringIO()) as out:
         task._run_analysis(0)
@@ -601,7 +601,7 @@ class ZeroLockRoundAngleTests(unittest.TestCase):
 class ZeroLockPrimitiveTests(unittest.TestCase):
 
     def setUp(self):
-        self.task = FiducialPolynomialWarp3D(
+        self.task = FiducialDepthWarp3D(
             _DataSet(), dict(PARAMETERS, xy_reject_zero_lock=True),
             'PolyWarp')
 
@@ -704,7 +704,7 @@ class ZeroLockPrimitiveTests(unittest.TestCase):
         lock = z > 32.0
         y = np.where(lock, 0.0, truth)
         x = np.where(lock, 0.0, -truth)
-        off = FiducialPolynomialWarp3D(_DataSet(), dict(PARAMETERS),
+        off = FiducialDepthWarp3D(_DataSet(), dict(PARAMETERS),
                                        'PolyWarp')
         for flags in (lock, np.ones(len(z), bool)):
             result = off._fit_xy_samples(z, y, x, flags, 5.0, -5.0, 3)
@@ -723,7 +723,7 @@ class ZeroLockPrimitiveTests(unittest.TestCase):
                     {'xy_zero_lock_min_rigid_px': True},
                     {'xy_zero_lock_reach_px': float('nan')}):
             with self.assertRaises(ValueError, msg=str(bad)):
-                FiducialPolynomialWarp3D(_DataSet(), dict(PARAMETERS, **bad),
+                FiducialDepthWarp3D(_DataSet(), dict(PARAMETERS, **bad),
                                          'PolyWarp')
 
 

@@ -24,7 +24,11 @@ pip install cellpose==4.2.1.1 numpy==2.4.4 pandas==3.0.5 scikit-image==0.25.2 sc
     tensorflow==2.20.0 csbdeep==0.8.1 xmltodict boto3 pyclustering python-dotenv requests \
     seaborn Pillow
 pip install --no-deps -e "$MERLIN"
+# depthwarp, the registration package FiducialDepthWarp3D is built from: a checkout next to MERlin
+# (editable), else the version MERlin pins
+if [ -d "$MERLIN/../depthwarp" ]; then pip install --no-deps -e "$MERLIN/../depthwarp"
+else pip install --no-deps "depthwarp @ git+https://github.com/jiahaozhang2025/depthwarp.git@v0.1.0"; fi
 python -c "from cellpose import models; models.CellposeModel(gpu=False, pretrained_model='cpsam_v2')"
 python -c "import csbdeep, tensorflow as tf; print('tensorflow', tf.__version__, '| csbdeep', csbdeep.__version__)"
-python -c "import merlin, cellpose, numpy, pandas, torch; from merlin.analysis import segment, decode, partition; print('merlin', merlin.version(), '| cellpose', cellpose.version, '| numpy', numpy.__version__, '| pandas', pandas.__version__, '| torch', torch.__version__)"
+python -c "import merlin, cellpose, numpy, pandas, torch; from merlin.analysis import segment, decode, partition, warp; print('merlin', merlin.version(), '| cellpose', cellpose.version, '| numpy', numpy.__version__, '| pandas', pandas.__version__, '| torch', torch.__version__)"
 echo "merlin env ready at $ENV"

@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D rigid_walk_confirm: the rigid walk's ghost peak.
+"""FiducialDepthWarp3D rigid_walk_confirm: the rigid walk's ghost peak.
 
 The rigid walk searches its FIRST plane wide (+-rigid_search_bound about
 zero) so it can overrule a bad 2D frame, then every later plane only
@@ -36,7 +36,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 
 SIZE = 256
 NPLANES = 16
@@ -58,7 +58,7 @@ def beads(seed, n=500):
 
 def at(image, offset):
     """image moved so that the measured shift (moving -> fixed) is offset."""
-    return FiducialPolynomialWarp3D._shift_image(image, -offset[0],
+    return FiducialDepthWarp3D._shift_image(image, -offset[0],
                                                  -offset[1])
 
 
@@ -165,7 +165,7 @@ def task_for(confirm):
     parameters = dict(PARAMETERS)
     if confirm is not None:
         parameters['rigid_walk_confirm'] = confirm
-    return FiducialPolynomialWarp3D(_DataSet(), parameters, 'PolyWarp')
+    return FiducialDepthWarp3D(_DataSet(), parameters, 'PolyWarp')
 
 
 def rigid(confirm):
@@ -288,7 +288,7 @@ class RigidWalkConfirmTests(unittest.TestCase):
 
     def test_option_must_be_boolean(self):
         with self.assertRaises(ValueError):
-            FiducialPolynomialWarp3D(_DataSet(), {'rigid_walk_confirm': 1},
+            FiducialDepthWarp3D(_DataSet(), {'rigid_walk_confirm': 1},
                                      'PolyWarp')
 
 

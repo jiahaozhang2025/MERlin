@@ -1,6 +1,6 @@
 """Surface-first registration: FiducialRoundRotation measure_on
 'fiducial_frame' starts from the 2D fiducial frame's own rigid offset, and
-FiducialPolynomialWarp3D rigid_source 'frame' measures its rigid offset on the
+FiducialDepthWarp3D rigid_source 'frame' measures its rigid offset on the
 2D frame alone (turned back by the round angle), then fits the depth drift
 from it.
 
@@ -25,8 +25,8 @@ import numpy as np
 import pandas as pd
 from skimage import transform
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
-from merlin.analysis.warp import FiducialRoundRotation
+from merlin.analysis.depth import FiducialDepthWarp3D
+from merlin.analysis.depth import FiducialRoundRotation
 
 SHAPE = (384, 384)
 CENTRE = ((SHAPE[1] - 1) / 2.0, (SHAPE[0] - 1) / 2.0)
@@ -206,7 +206,7 @@ def poly_task(dataSet, name, **extra):
                       write_fiducial_images=False,
                       write_aligned_images=False, boundary_smooth=False)
     parameters.update(extra)
-    task = FiducialPolynomialWarp3D(dataSet, parameters, name)
+    task = FiducialDepthWarp3D(dataSet, parameters, name)
     dataSet.tasks[name] = task
     return task
 
@@ -223,7 +223,7 @@ def run_all(task):
 def walk_answers(dataSet, fov, owners):
     """The default registration's rigid offsets (with the walk) and its
     rigid_walk records, on unrotated frames."""
-    measurer = FiducialPolynomialWarp3D(dataSet, dict(SHARED))
+    measurer = FiducialDepthWarp3D(dataSet, dict(SHARED))
     with contextlib.redirect_stdout(io.StringIO()):
         offsets = measurer._measure_rigid_offsets(fov, dataChannels=owners)
     records = {r['dataChannel']: r
@@ -332,7 +332,7 @@ class RoundRotationFromTheSurfaceTests(unittest.TestCase):
 
 
 class RigidSourceFrameTests(unittest.TestCase):
-    """FiducialPolynomialWarp3D rigid_source 'frame': rigid xy again on the
+    """FiducialDepthWarp3D rigid_source 'frame': rigid xy again on the
     turned-back 2D frame, then the depth fit from it."""
 
     @classmethod
@@ -347,13 +347,13 @@ class RigidSourceFrameTests(unittest.TestCase):
         cls.frameLog = run_all(cls.frame)
 
     def test_parameter(self):
-        self.assertEqual(FiducialPolynomialWarp3D(
+        self.assertEqual(FiducialDepthWarp3D(
             _DataSet(WALK_NEAR)).parameters['rigid_source'],
             'frame_and_walk')
         self.assertEqual(self.frame.parameters['rigid_source'], 'frame')
         for value in ('walk', 'stack', None):
             with self.assertRaises(ValueError):
-                FiducialPolynomialWarp3D(_DataSet(WALK_NEAR),
+                FiducialDepthWarp3D(_DataSet(WALK_NEAR),
                                          {'rigid_source': value})
 
     def test_explicit_frame_and_walk_is_the_default(self):

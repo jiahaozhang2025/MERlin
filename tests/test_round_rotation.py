@@ -1,4 +1,4 @@
-"""FiducialRoundRotation, and FiducialPolynomialWarp3D with rotation_task.
+"""FiducialRoundRotation, and FiducialDepthWarp3D with rotation_task.
 
 Synthetic 3 x 3 fov layout. Each moving stack is the reference turned by its
 round's angle about the frame centre (the same angle in every fov), plus a
@@ -25,8 +25,8 @@ import numpy as np
 import pandas as pd
 from skimage import transform
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
-from merlin.analysis.warp import FiducialRoundRotation
+from merlin.analysis.depth import FiducialDepthWarp3D
+from merlin.analysis.depth import FiducialRoundRotation
 
 SHAPE = (384, 384)
 CENTRE = ((SHAPE[1] - 1) / 2.0, (SHAPE[0] - 1) / 2.0)
@@ -240,7 +240,7 @@ def poly_task(dataSet, **extra):
                       write_aligned_images=False, boundary_smooth=False)
     parameters.update(extra)
     name = parameters.pop('analysis_name', 'PolyWarp')
-    task = FiducialPolynomialWarp3D(dataSet, parameters, name)
+    task = FiducialDepthWarp3D(dataSet, parameters, name)
     dataSet.tasks[name] = task
     return task
 
@@ -384,7 +384,7 @@ class RoundRotationTests(unittest.TestCase):
                                                'measure_plane': 3})
         self.assertEqual(FiducialRoundRotation(_DataSet()).parameters[
             'measure_on'], 'stack_plane')
-        defaults = FiducialPolynomialWarp3D(_DataSet()).parameters
+        defaults = FiducialDepthWarp3D(_DataSet()).parameters
         task = FiducialRoundRotation(_DataSet())
         for name in FiducialRoundRotation._MEASUREMENT_PARAMETERS:
             self.assertEqual(task.parameters[name], defaults[name], name)
@@ -393,7 +393,7 @@ class RoundRotationTests(unittest.TestCase):
         self.assertEqual((task.parameters['rotation_tiles'],
                           task.parameters['rotation_tile_min_snr'],
                           task.parameters['rotation_min_tiles']), (6, 8.0, 8))
-        for name in FiducialPolynomialWarp3D._REMOVED_PARAMETERS:
+        for name in FiducialDepthWarp3D._REMOVED_PARAMETERS:
             self.assertNotIn(name, defaults)
 
     # ---- measure_on ----
@@ -484,12 +484,12 @@ class RoundRotationTests(unittest.TestCase):
 
     def test_poly_parameters(self):
         self.assertEqual(self.poly.get_dependencies(), ['RoundRot'])
-        self.assertEqual(FiducialPolynomialWarp3D(
+        self.assertEqual(FiducialDepthWarp3D(
             _DataSet()).get_dependencies(), [])
-        self.assertEqual(FiducialPolynomialWarp3D(
+        self.assertEqual(FiducialDepthWarp3D(
             _DataSet(), {'rotation_task': 'X'}).get_dependencies(), ['X'])
         with self.assertRaises(ValueError):
-            FiducialPolynomialWarp3D(_DataSet(), {'rotation_task': 'X',
+            FiducialDepthWarp3D(_DataSet(), {'rotation_task': 'X',
                                                   'rotation_correction': False})
 
     def test_old_style_parameters_give_identical_outputs(self):

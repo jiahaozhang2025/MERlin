@@ -42,7 +42,7 @@ from skimage import transform
 
 from merlin.analysis import decode
 from merlin.analysis import deduplicate
-from merlin.analysis import warp
+from merlin.analysis import depth
 from merlin.core import analysistask
 from merlin.core import dataset
 from merlin.util import decoding
@@ -295,8 +295,8 @@ class BoundsTests(unittest.TestCase):
             (12, H - 7, 9, W - 15))
 
 
-class _PolyWarp(warp.FiducialPolynomialWarp3D):
-    """FiducialPolynomialWarp3D's own get_transformation over a given
+class _PolyWarp(depth.FiducialDepthWarp3D):
+    """FiducialDepthWarp3D's own get_transformation over a given
     transformation table (no data set, no run)."""
 
     def __init__(self, table):

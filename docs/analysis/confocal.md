@@ -42,7 +42,7 @@ misidentification rate and all of `Segment`.
   the correlation compares a frame with itself and returns exactly (0, 0) for
   every FOV.
 
-## Registration (`FiducialPolynomialWarp3D`)
+## Registration (`FiducialDepthWarp3D`)
 
 - `rigid_only_channels`: polyT and DAPI carry beads only near the coverslip, so
   they keep their rigid offset and skip the depth fit. An acquisition without
@@ -104,7 +104,7 @@ Not used here:
   filter, `rigid_*` and `z_search_range` / `z_min_score` settings, and set
   `rotation_task` to its name in `PolyWarp`:
 
-      {"task": "FiducialRoundRotation", "module": "merlin.analysis.warp",
+      {"task": "FiducialRoundRotation", "module": "merlin.analysis.depth",
        "analysis_name": "RoundRotation", "parameters": {...}}
 
   Run `merlin -t RoundRotation --check-done` once its fragments are done and

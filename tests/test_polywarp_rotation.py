@@ -1,4 +1,4 @@
-"""FiducialPolynomialWarp3D: applying a round angle (rotation_task), and
+"""FiducialDepthWarp3D: applying a round angle (rotation_task), and
 reading a task saved with the removed per-stack angle.
 
 Synthetic bead stacks: the moving round is the fixed round turned by a known
@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 from skimage import transform
 
-from merlin.analysis.warp import FiducialPolynomialWarp3D
+from merlin.analysis.depth import FiducialDepthWarp3D
 from merlin.analysis.decode import compute_crop_bounds
 from merlin.analysis.decode import DEFAULT_CROP_WIDTH
 from merlin.analysis.crossfov_composite_warp import CrossFOVCompositeWarp
@@ -150,7 +150,7 @@ PARAMETERS = {
 
 
 def make(dataSet, **extra):
-    task = FiducialPolynomialWarp3D(dataSet, dict(PARAMETERS, **extra),
+    task = FiducialDepthWarp3D(dataSet, dict(PARAMETERS, **extra),
                                     'PolyWarp')
     dataSet.tasks['PolyWarp'] = task
     return task
@@ -369,14 +369,14 @@ class StackAngleTaskTests(unittest.TestCase):
     def setUpClass(cls):
         # tables with an angle, as such a task wrote them
         cls.written = run(True)
-        cls.legacy = FiducialPolynomialWarp3D(cls.written.dataSet, dict(
+        cls.legacy = FiducialDepthWarp3D(cls.written.dataSet, dict(
             PARAMETERS, **dict(OLD_DEFAULTS, rotation_correction=True)),
             'PolyWarp')
 
     def test_loads(self):
         self.assertTrue(self.legacy.parameters['rotation_correction'])
         self.assertIsNone(self.legacy.parameters['rotation_task'])
-        for name in FiducialPolynomialWarp3D._REMOVED_PARAMETERS:
+        for name in FiducialDepthWarp3D._REMOVED_PARAMETERS:
             self.assertNotIn(name, self.legacy.parameters)
 
     def test_refuses_to_run(self):

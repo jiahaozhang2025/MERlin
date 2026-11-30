@@ -41,12 +41,22 @@ major change was made.
   load with their defaults, so a fragment rerun uses the new region; an
   analysis that must match an older decode sets `all` and 0.
 
-### Registration (`merlin/analysis/warp.py`)
+### Registration (`merlin/analysis/depth.py`, `merlin/util/depth.py`, [depthwarp](https://github.com/jiahaozhang2025/depthwarp))
 
-- `FiducialPolynomialWarp3D` (replaces `FiducialCorrelationWarp3D`): Registers
+- `FiducialDepthWarp3D` (replaces `FiducialCorrelationWarp3D`): Registers
   every round to the first in three dimensions, per FOV and fiducial stack, for
   gel-embedded thick samples whose drift changes with depth. Every channel the
   data organization describes is registered. Options under Minor changes.
+  - The computations are the separate
+    [depthwarp](https://github.com/jiahaozhang2025/depthwarp) package, installed
+    with MERlin: one module per step, with the polynomial and penalised-spline
+    depth curves as separate implementations (`PolynomialCurve`,
+    `SplineCurve`). The tasks are in `merlin/analysis/depth.py`; choosing each
+    step's curve from the options, reading the bead planes and building the
+    tables in `merlin/util/depth.py`.
+  - Named `FiducialPolynomialWarp3D` in `merlin/analysis/warp.py` until
+    2026-11-30. Both still load, so existing analysis files and analyses run
+    before the move work unchanged.
   - Rigid offset from the 2D fiducial frame, refined or overruled by a walk
     into the bead stack (`rigid_source`, `rigid_walk_confirm`);
     `rigid_only_channels` keep it at every depth.
@@ -358,7 +368,7 @@ Opt-in tasks; nothing changes unless an analysis lists them
 - `write_filtered_fovs`: Selects FOVs for filtered-image output.
 - `write_filtered_z`: Selects z planes for filtered-image output.
 
-### Registration (`merlin/analysis/warp.py`)
+### Registration (`merlin/analysis/warp.py`, `merlin/analysis/depth.py`)
 
 - `median_filter` (default true): The fiducial hot-pixel median filter, always
   applied before, can be turned off.
@@ -381,7 +391,7 @@ Opt-in tasks; nothing changes unless an analysis lists them
   at each z plane (`write_averaged_*` set its filtering and orientation).
 - Registration metrics: Saves per-channel x/y shifts, registration error, and
   phase difference.
-- `FiducialPolynomialWarp3D` options:
+- `FiducialDepthWarp3D` options:
   - `z_polynomial_order` (default 1), `xy_polynomial_order` (default 3): Degrees
     of the depth fits.
   - `z_sample_step`, `xy_sample_step`: Plane spacing of the z and xy samples.
