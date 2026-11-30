@@ -11,7 +11,7 @@ from typing import List, Tuple
 
 from merlin.core import dataset
 from merlin.core import analysistask
-from merlin.analysis import warp
+from merlin.analysis import depth
 from merlin.util import decoding
 from merlin.util import barcodedb
 from merlin.data.codebook import Codebook
@@ -54,7 +54,7 @@ def warp_transformations(warpTask, fov: int, dataChannels=None) -> list:
     """The warp task's transformations of fov: all of them (dataChannels
     None), or only those of the given data channels.
 
-    A FiducialPolynomialWarp3D has one transformation per (data channel,
+    A FiducialDepthWarp3D has one transformation per (data channel,
     plane) row of its transformation table, and get_transformation(fov)
     lists them in the table's row order; the other warp tasks have one per
     data channel, indexed by the channel.
@@ -63,7 +63,7 @@ def warp_transformations(warpTask, fov: int, dataChannels=None) -> list:
     # changing the sampling transformations returned to image consumers.
     if hasattr(warpTask, 'get_crop_transformations'):
         # None: the warp has nothing special for the crop (a
-        # FiducialPolynomialWarp3D without bspline_correction)
+        # FiducialDepthWarp3D without bspline_correction)
         crop = warpTask.get_crop_transformations(fov, dataChannels)
         if crop is not None:
             return list(crop)
@@ -71,7 +71,7 @@ def warp_transformations(warpTask, fov: int, dataChannels=None) -> list:
     if dataChannels is None:
         return transforms
     wanted = sorted({int(c) for c in dataChannels})
-    if isinstance(warpTask, warp.FiducialPolynomialWarp3D):
+    if isinstance(warpTask, depth.FiducialDepthWarp3D):
         table = warpTask.get_transformation_table(fov)
         if len(table) != len(transforms):
             raise ValueError(

@@ -40,11 +40,11 @@ import pandas as pd
 from skimage import transform
 
 from merlin.analysis import decode
-from merlin.analysis import warp
+from merlin.analysis import depth
 from merlin.util import aberration
 
 
-class CrossFOVCompositeWarp(warp.FiducialPolynomialWarp3D):
+class CrossFOVCompositeWarp(depth.FiducialDepthWarp3D):
 
     def __init__(self, dataSet, parameters=None, analysisName=None):
         super().__init__(dataSet, parameters, analysisName)

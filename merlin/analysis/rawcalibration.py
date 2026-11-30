@@ -11,7 +11,7 @@ import numpy as np
 from skimage import transform
 
 from merlin.core import analysistask
-from merlin.analysis import decode, warp, filterbarcodes
+from merlin.analysis import decode, depth, warp, filterbarcodes
 from merlin.util import aberration, bitregistration, decoding
 
 
@@ -31,7 +31,7 @@ def _check_base_warp(warpTask, fov, channels):
     whose own sampler does more (depth resampling, xy that changes with depth,
     neighbour fill) rather than drop that correction silently."""
     kind = type(warpTask)
-    if kind is warp.FiducialPolynomialWarp3D:
+    if kind in (depth.FiducialDepthWarp3D, depth.FiducialPolynomialWarp3D):
         table = warpTask.get_transformation_table(fov)
         table = table[table['dataChannel'].isin(channels)]
         moves = bool((np.abs(table['zPos_new'] - table['zPos']) > 1e-6).any())
@@ -40,7 +40,7 @@ def _check_base_warp(warpTask, fov, channels):
                 spread = table.groupby('dataChannel')[column].agg(lambda v: v.max() - v.min())
                 moves = moves or bool((spread > 1e-6).any())
         if moves:
-            raise ValueError('Bit alignment needs a depth-independent FiducialPolynomialWarp3D: '
+            raise ValueError('Bit alignment needs a depth-independent FiducialDepthWarp3D: '
                              'fov %d has a z offset or an xy that changes with depth' % fov)
     elif not (kind.get_aligned_image is warp.Warp.get_aligned_image
               or (kind is warp.FiducialCorrelationWarp and not warpTask.parameters.get('register_3d', False))):
