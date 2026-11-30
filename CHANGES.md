@@ -61,7 +61,7 @@ major change was made.
   `fill_threshold` (planes shifted by at most this are not filled) defaults to
   the decode `crop_width` default, 50 (was 100); keep it at most the
   `crop_width` of the tasks that decode the warp's images. A PolyWarp with
-  `rotation_task` is refused.
+  `rotation_task` or `affine_correction` is refused.
 
 ### Optimize (`merlin/analysis/optimize.py`)
 
@@ -113,11 +113,15 @@ Opt-in tasks; nothing changes unless an analysis lists them
 - `HotPixelMap` (`merlin/analysis/hotpixel.py`): New task that finds the
   camera's hot pixels from raw frames sampled across FOVs and planes (a pixel
   above its 5 x 5 median in the median frame of at least two channels of one
-  camera).
+  camera). `sample_fovs`, `sample_planes`, `data_channels` choose the frames;
+  `excess_threshold` (50), `median_filter_size` (5), `min_channels` (2) the
+  test; `camera_colors` lists each camera's colours (default one camera);
+  `hot_pixels.csv` lists the pixels.
 - `hot_pixel_task` (`DeconvolutionPreprocess`, off by default): Replaces those
-  pixels in every raw frame by the median of their non-hot 3 x 3 neighbours,
-  in camera space before the depth blend and the warp (`get_aligned_image`'s
-  new `hotPixels` argument); the warp task is unchanged.
+  pixels in every raw frame by the median of their non-hot 3 x 3 neighbours
+  (wider up to `replace_max_radius` when all are hot), in camera space before
+  the depth blend and the warp (`get_aligned_image`'s new `hotPixels`
+  argument); the warp task is unchanged.
 
 ### Barcode filtering (`merlin/analysis/filterbarcodes.py`)
 
@@ -189,6 +193,10 @@ Opt-in tasks; nothing changes unless an analysis lists them
 - Cellpose-SAM replaces cellpose 2/3: the 3D cellpose tasks run cellpose >= 4
   (default model `cpsam_v2`); `CellPoseSegment` and `CellPoseSegmentSingleChannel` are removed.
 - `z_index`: Segments one z plane and repeats its outlines on every plane.
+- `cellpose_3d_stitching` (default true): Segments each plane in 2D and links
+  planes whose masks overlap by `stitch_threshold` (IoU); false runs cellpose's
+  3D mode with z scaled by `anisotropy`. `dump_segmented_fovs` picks the FOVs
+  whose masks and images are dumped.
 - `FilterCells`: New task that removes non-cell objects after a provisional
   partition, by footprint area, width, barcode count and barcode density.
 - `CellPoseSegmentBitComposite3D`: New task for datasets without a cell stain;
@@ -353,6 +361,8 @@ Opt-in tasks; nothing changes unless an analysis lists them
   - `z_polynomial_order` (default 1), `xy_polynomial_order` (default 3): Degrees
     of the depth fits.
   - `z_sample_step`, `xy_sample_step`: Plane spacing of the z and xy samples.
+  - `z_search_range` (default 6): Half-width of the z search, in fiducial
+    planes.
   - `xy_search_bound`, `minimum_overlap_pixels`, `zero_below_percentile`: Bound
     and gate each correlation.
   - `robust_trim_iterations`, `robust_trim_sigma`: Trim outlying samples from
@@ -393,7 +403,8 @@ Opt-in tasks; nothing changes unless an analysis lists them
     the same lock `rigid_walk_confirm` rejects. Dropped samples leave the xy
     fit and `z_xy_refine`'s xy fit and count as not kept; too few left and xy
     is the rigid offset at every depth. Beyond the outermost kept sample xy
-    is the cubic through the kept samples. `z_fit_status` gains
+    is the cubic through the kept samples (straight with `xy_end_hold`).
+    `z_fit_status` gains
     `n_xy_samples`, `n_xy_zero_lock`, `xy_rigid_fallback` (and
     `n_xy_zero_lock_first`), the QC table `zero_lock`.
   - `measure_on` (`FiducialRoundRotation`, default `stack_plane`):
@@ -439,7 +450,8 @@ Opt-in tasks; nothing changes unless an analysis lists them
   - `depth_fit` (default `polynomial`): `pspline` makes every curve in depth (z,
     xy, linear part, field coefficients) a cubic B-spline with
     `depth_spline_intervals` intervals and a GCV-chosen second-difference
-    penalty (a line unless the samples call for more), same robust trimming;
+    penalty (`depth_spline_gcv_gamma`; a line unless the samples call for
+    more), same robust trimming;
     coefficient columns `<name>_s<k>`. `z_depth_fit`, `xy_depth_fit`,
     `affine_depth_fit`, `bspline_depth_fit` (absent = `depth_fit`) choose per
     curve. Splines are local: at the stack ends they follow the last samples.
@@ -466,7 +478,8 @@ Opt-in tasks; nothing changes unless an analysis lists them
 - `feature_labels_<fov>.csv`: Maps each mask label to its feature id. Mask dumps
   are zlib-compressed.
 - `FilterCells` outputs: `cell_qc_<fov>.csv` (status of every label) and
-  `filtered_mask<fov>.tif` (labels before and after filtering).
+  `filtered_mask<fov>.tif` (labels before and after filtering; `write_masks`,
+  default true).
 - `read_feature_metadata`: A FOV with no features returns an empty table.
 - Cell ids read back from CSV are always strings, as pandas >= 3 parses them as
   integers.

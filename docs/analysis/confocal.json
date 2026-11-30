@@ -1,14 +1,14 @@
 {
   "_comment": [
-    "Full pipeline for a thick-tissue confocal MERFISH acquisition: a thick slab,",
-    "many z planes, bit rounds on an MHD4 constant-weight-4 codebook, plus a",
-    "protein channel on a late imaging round and polyT/DAPI in a separate file.",
-    "Task order: GlobalAlign -> PolyWarp -> Preprocess -> Optimize x3 -> Decode ->",
-    "Dedup -> MoleculeThreshold -> FilterBarcodes, with Segment -> CleanBoundaries ->",
-    "CombineBoundaries -> RefineCells feeding Partition.",
+    "Full pipeline for a confocal MERFISH acquisition: a thick slab, many z",
+    "planes, bit rounds on an MHD4 constant-weight-4 codebook, plus a protein",
+    "channel on a late imaging round and polyT/DAPI in a separate file.",
+    "Task order: GlobalAlign -> PolyWarp -> HotPixels -> Preprocess -> Optimize x10 ->",
+    "Decode -> Dedup -> MoleculeThreshold -> FilterBarcodes, with Segment ->",
+    "CleanBoundaries -> CombineBoundaries -> RefineCells feeding Partition.",
     "Dependencies are by analysis_name, so rename a task and its dependents too.",
-    "The PolyWarp settings were tuned on real data; the rest are working defaults",
-    "to adapt. See thick_tissue_confocal.md."
+    "Registration through filtering use the settings of the newest dataset run",
+    "with this pipeline; segmentation is an example. See confocal.md."
   ],
   "analysis_tasks": [
     {
@@ -22,55 +22,74 @@
       "task": "FiducialPolynomialWarp3D",
       "module": "merlin.analysis.warp",
       "analysis_name": "PolyWarp",
-      "_comment": "Registration. Registers EVERY channel the dataorganization describes, so a protein channel on a late round needs only a row of its own -- no standalone offset script. See thick_tissue_confocal.md for what each setting is for and for the opt-in models (rotation_task, affine_correction, bspline_correction, depth_fit, end holds), which stay off here.",
+      "_comment": "Registration. Registers EVERY channel the dataorganization describes, so a protein channel on a late round needs only a row of its own. Rigid offset from the 2D frame, z and xy drift in depth, plus a smooth field across the frame per fov and stack (bspline_correction), held beyond each stack's good samples. See confocal.md.",
       "parameters": {
         "highpass_sigma": 3,
         "median_filter": true,
         "edge_width_to_remove": 20,
-        "zero_below_percentile": 5,
+        "zero_below_percentile": 99,
         "interpolation": "weighted",
-        "xy_polynomial_order": 3,
-        "z_polynomial_order": 1,
-        "xy_sample_step": 6,
-        "z_sample_step": 16,
-        "xy_search_bound": 10,
-        "z_search_range": 6,
+        "rigid_source": "frame",
+        "rigid_search_bound": 500,
         "rigid_plane_search": 40,
         "rigid_plane_step": 4,
         "rigid_snr_ratio": 1.5,
-        "rigid_search_bound": 200,
         "rigid_walk_bound": 15,
         "rigid_walk_confirm": true,
         "rigid_only_channels": [
           "polyT",
           "DAPI"
         ],
+        "z_polynomial_order": 1,
+        "xy_polynomial_order": 3,
+        "z_sample_step": 16,
+        "xy_sample_step": 6,
+        "z_search_range": 16,
+        "z_min_score": 0.2,
+        "xy_search_bound": 10,
         "z_xy_refine": true,
         "xy_reject_zero_lock": true,
+        "xy_zero_lock_keep_px": 1.0,
+        "xy_end_hold": true,
+        "bspline_correction": true,
+        "bspline_end_hold": true,
+        "depth_fit": "pspline",
+        "depth_spline_intervals": 4,
+        "z_depth_fit": "polynomial",
+        "xy_depth_fit": "polynomial",
         "max_z_fit_residual": 0.5,
         "max_xy_fit_residual": 0.5,
         "min_xy_planes_kept": 0.5,
-        "per_z_slice_num_threads": 16,
-        "stack_num_threads": 4,
+        "per_z_slice_num_threads": 8,
+        "stack_num_threads": 2,
         "write_qc_table": true
+      }
+    },
+    {
+      "task": "HotPixelMap",
+      "module": "merlin.analysis.hotpixel",
+      "analysis_name": "HotPixels",
+      "_comment": "Finds the camera's hot pixels from raw frames sampled across fovs and planes; Preprocess replaces them in camera space before the warp.",
+      "parameters": {
+        "threads": 16
       }
     },
     {
       "task": "DeconvolutionPreprocess",
       "module": "merlin.analysis.preprocess",
       "analysis_name": "Preprocess",
-      "_comment": "High-pass to kill out-of-focus background, then Lucy-Richardson deconvolution. highpass_sigma 3 is a plain Gaussian high-pass; an FFT high-pass only looked better here while chromatic misregistration was still present, and lost that advantage once registration was correct.",
+      "_comment": "Hot pixels replaced, then a Gaussian high-pass (sigma 2) and a low-pass (sigma 1). No deconvolution: any non-positive decon_sigma turns it off.",
       "parameters": {
         "warp_task": "PolyWarp",
+        "hot_pixel_task": "HotPixels",
         "codebook_index": 0,
-        "highpass_sigma": 3,
+        "highpass_sigma": 2,
         "lowpass_sigma": 1,
-        "decon_sigma": 2,
-        "decon_iterations": 20,
+        "decon_sigma": -1,
         "decon_method": "lucyrichardson",
         "deconvolve_after_highpass": true,
-        "lowpass_after_deconvolution": false,
-        "save_pixel_histogram": true,
+        "lowpass_after_deconvolution": true,
+        "save_pixel_histogram": false,
         "write_preprocessed_images": false,
         "preprocess_threads": 1
       }
@@ -79,20 +98,21 @@
       "task": "OptimizeIteration",
       "module": "merlin.analysis.optimize",
       "analysis_name": "Optimize1",
-      "_comment": "Per-bit scale factors. Each iteration re-estimates them from the previous one; three is a usual number, add more if the factors have not settled.",
+      "_comment": "Per-bit scale factors and the chromatic correction, each iteration from 30 random fovs (random_seed) and the previous iteration's factors.",
       "parameters": {
         "warp_task": "PolyWarp",
         "preprocess_task": "Preprocess",
-        "fov_per_iteration": 50,
+        "fov_per_iteration": 30,
         "area_threshold": 4,
-        "distance_threshold": 0.5176,
+        "distance_threshold": 0.6,
         "crop_width": 50,
         "adaptive_crop": true,
         "optimize_background": false,
-        "optimize_chromatic_correction": false,
+        "optimize_chromatic_correction": true,
         "normalize_scale_factors": true,
         "write_decoded_images": false,
-        "tiling_num_threads": 1
+        "tiling_num_threads": 1,
+        "random_seed": 1
       }
     },
     {
@@ -103,16 +123,17 @@
       "parameters": {
         "warp_task": "PolyWarp",
         "preprocess_task": "Preprocess",
-        "fov_per_iteration": 50,
+        "fov_per_iteration": 30,
         "area_threshold": 4,
-        "distance_threshold": 0.5176,
+        "distance_threshold": 0.6,
         "crop_width": 50,
         "adaptive_crop": true,
         "optimize_background": false,
-        "optimize_chromatic_correction": false,
+        "optimize_chromatic_correction": true,
         "normalize_scale_factors": true,
         "write_decoded_images": false,
         "tiling_num_threads": 1,
+        "random_seed": 2,
         "previous_iteration": "Optimize1"
       }
     },
@@ -124,17 +145,172 @@
       "parameters": {
         "warp_task": "PolyWarp",
         "preprocess_task": "Preprocess",
-        "fov_per_iteration": 50,
+        "fov_per_iteration": 30,
         "area_threshold": 4,
-        "distance_threshold": 0.5176,
+        "distance_threshold": 0.6,
         "crop_width": 50,
         "adaptive_crop": true,
         "optimize_background": false,
-        "optimize_chromatic_correction": false,
+        "optimize_chromatic_correction": true,
         "normalize_scale_factors": true,
         "write_decoded_images": false,
         "tiling_num_threads": 1,
+        "random_seed": 3,
         "previous_iteration": "Optimize2"
+      }
+    },
+    {
+      "task": "OptimizeIteration",
+      "module": "merlin.analysis.optimize",
+      "analysis_name": "Optimize4",
+      "_comment": "Chained off Optimize3 via previous_iteration.",
+      "parameters": {
+        "warp_task": "PolyWarp",
+        "preprocess_task": "Preprocess",
+        "fov_per_iteration": 30,
+        "area_threshold": 4,
+        "distance_threshold": 0.6,
+        "crop_width": 50,
+        "adaptive_crop": true,
+        "optimize_background": false,
+        "optimize_chromatic_correction": true,
+        "normalize_scale_factors": true,
+        "write_decoded_images": false,
+        "tiling_num_threads": 1,
+        "random_seed": 4,
+        "previous_iteration": "Optimize3"
+      }
+    },
+    {
+      "task": "OptimizeIteration",
+      "module": "merlin.analysis.optimize",
+      "analysis_name": "Optimize5",
+      "_comment": "Chained off Optimize4 via previous_iteration.",
+      "parameters": {
+        "warp_task": "PolyWarp",
+        "preprocess_task": "Preprocess",
+        "fov_per_iteration": 30,
+        "area_threshold": 4,
+        "distance_threshold": 0.6,
+        "crop_width": 50,
+        "adaptive_crop": true,
+        "optimize_background": false,
+        "optimize_chromatic_correction": true,
+        "normalize_scale_factors": true,
+        "write_decoded_images": false,
+        "tiling_num_threads": 1,
+        "random_seed": 5,
+        "previous_iteration": "Optimize4"
+      }
+    },
+    {
+      "task": "OptimizeIteration",
+      "module": "merlin.analysis.optimize",
+      "analysis_name": "Optimize6",
+      "_comment": "Chained off Optimize5 via previous_iteration.",
+      "parameters": {
+        "warp_task": "PolyWarp",
+        "preprocess_task": "Preprocess",
+        "fov_per_iteration": 30,
+        "area_threshold": 4,
+        "distance_threshold": 0.6,
+        "crop_width": 50,
+        "adaptive_crop": true,
+        "optimize_background": false,
+        "optimize_chromatic_correction": true,
+        "normalize_scale_factors": true,
+        "write_decoded_images": false,
+        "tiling_num_threads": 1,
+        "random_seed": 6,
+        "previous_iteration": "Optimize5"
+      }
+    },
+    {
+      "task": "OptimizeIteration",
+      "module": "merlin.analysis.optimize",
+      "analysis_name": "Optimize7",
+      "_comment": "Chained off Optimize6 via previous_iteration.",
+      "parameters": {
+        "warp_task": "PolyWarp",
+        "preprocess_task": "Preprocess",
+        "fov_per_iteration": 30,
+        "area_threshold": 4,
+        "distance_threshold": 0.6,
+        "crop_width": 50,
+        "adaptive_crop": true,
+        "optimize_background": false,
+        "optimize_chromatic_correction": true,
+        "normalize_scale_factors": true,
+        "write_decoded_images": false,
+        "tiling_num_threads": 1,
+        "random_seed": 7,
+        "previous_iteration": "Optimize6"
+      }
+    },
+    {
+      "task": "OptimizeIteration",
+      "module": "merlin.analysis.optimize",
+      "analysis_name": "Optimize8",
+      "_comment": "Chained off Optimize7 via previous_iteration.",
+      "parameters": {
+        "warp_task": "PolyWarp",
+        "preprocess_task": "Preprocess",
+        "fov_per_iteration": 30,
+        "area_threshold": 4,
+        "distance_threshold": 0.6,
+        "crop_width": 50,
+        "adaptive_crop": true,
+        "optimize_background": false,
+        "optimize_chromatic_correction": true,
+        "normalize_scale_factors": true,
+        "write_decoded_images": false,
+        "tiling_num_threads": 1,
+        "random_seed": 8,
+        "previous_iteration": "Optimize7"
+      }
+    },
+    {
+      "task": "OptimizeIteration",
+      "module": "merlin.analysis.optimize",
+      "analysis_name": "Optimize9",
+      "_comment": "Chained off Optimize8 via previous_iteration.",
+      "parameters": {
+        "warp_task": "PolyWarp",
+        "preprocess_task": "Preprocess",
+        "fov_per_iteration": 30,
+        "area_threshold": 4,
+        "distance_threshold": 0.6,
+        "crop_width": 50,
+        "adaptive_crop": true,
+        "optimize_background": false,
+        "optimize_chromatic_correction": true,
+        "normalize_scale_factors": true,
+        "write_decoded_images": false,
+        "tiling_num_threads": 1,
+        "random_seed": 9,
+        "previous_iteration": "Optimize8"
+      }
+    },
+    {
+      "task": "OptimizeIteration",
+      "module": "merlin.analysis.optimize",
+      "analysis_name": "Optimize10",
+      "_comment": "Chained off Optimize9 via previous_iteration.",
+      "parameters": {
+        "warp_task": "PolyWarp",
+        "preprocess_task": "Preprocess",
+        "fov_per_iteration": 30,
+        "area_threshold": 4,
+        "distance_threshold": 0.6,
+        "crop_width": 50,
+        "adaptive_crop": true,
+        "optimize_background": false,
+        "optimize_chromatic_correction": true,
+        "normalize_scale_factors": true,
+        "write_decoded_images": false,
+        "tiling_num_threads": 1,
+        "random_seed": 10,
+        "previous_iteration": "Optimize9"
       }
     },
     {
@@ -144,39 +320,34 @@
       "_comment": "Pixel decoding. per_z_slice_num_threads is the one that scales -- planes are independent. Leave torch_num_threads null so the task pins torch to one intra-op thread whenever the per-z pool is active; otherwise every z thread asks for every core and they contend (measured 1.43x).",
       "parameters": {
         "preprocess_task": "Preprocess",
-        "optimize_task": "Optimize3",
+        "optimize_task": "Optimize10",
         "global_align_task": "GlobalAlign",
         "crop_width": 50,
         "crop_in_image_space": true,
         "adaptive_crop": true,
-        "distance_threshold": 0.5167,
-        "magnitude_threshold": 0.0,
-        "minimum_area": 0,
+        "distance_threshold": 0.65,
+        "magnitude_threshold": 20,
+        "minimum_area": 2,
         "distance_metric": "dot_product",
         "decode_chunk_size": 8192,
         "per_z_slice_num_threads": 16,
         "torch_num_threads": null,
         "tiling_num_threads": 1,
         "decode_z_index": null,
+        "resumable_z_decoding": true,
         "remove_z_duplicated_barcodes": false,
-        "write_decoded_images": true,
-        "write_decoded_fovs": [
-          0
-        ],
-        "write_decoded_z": [
-          0
-        ]
+        "write_decoded_images": false
       }
     },
     {
       "task": "DeduplicateBarcodes",
       "module": "merlin.analysis.deduplicate",
       "analysis_name": "Dedup",
-      "_comment": "Merges a molecule's detections on neighbouring z planes into one row, so the misidentification target below holds per molecule, not per plane. max_z_gap_um must be at least the plane spacing.",
+      "_comment": "Merges a molecule's detections on neighbouring z planes into one row, so the misidentification target below holds per molecule, not per plane. max_z_gap_um must be at least the plane spacing (0.5 um here).",
       "parameters": {
         "decode_task": "Decode",
         "xy_radius_px": 2.0,
-        "max_z_gap_um": 0.75,
+        "max_z_gap_um": 1.25,
         "molecule_features": "sum"
       }
     },
@@ -194,8 +365,9 @@
         "area_bins": 20,
         "threshold_solver_method": "cumulative_bins",
         "intensity_transform": "log10",
-        "overshoot_toward_target": true,
-        "overshoot_tolerance": 0.2
+        "overshoot_toward_target": false,
+        "overshoot_tolerance": 0.2,
+        "bin_sample_fovs": 30
       }
     },
     {
@@ -207,13 +379,7 @@
         "decode_task": "Dedup",
         "adaptive_task": "MoleculeThreshold",
         "misidentification_rate": 0.05,
-        "write_filtered_images": true,
-        "write_filtered_fovs": [
-          0
-        ],
-        "write_filtered_z": [
-          0
-        ]
+        "write_filtered_images": false
       }
     },
     {
