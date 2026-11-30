@@ -47,13 +47,13 @@ major change was made.
   every round to the first in three dimensions, per FOV and fiducial stack, for
   gel-embedded thick samples whose drift changes with depth. Every channel the
   data organization describes is registered. Options under Minor changes.
-  - The computations are the separate
-    [depthwarp](https://github.com/jiahaozhang2025/depthwarp) package, installed
-    with MERlin: one module per step, with the polynomial and penalised-spline
-    depth curves as separate implementations (`PolynomialCurve`,
-    `SplineCurve`). The tasks are in `merlin/analysis/depth.py`; choosing each
-    step's curve from the options, reading the bead planes and building the
-    tables in `merlin/util/depth.py`.
+  - Source: [jiahaozhang2025/depthwarp](https://github.com/jiahaozhang2025/depthwarp),
+    installed with MERlin. It holds the computations, one module per step,
+    with the polynomial and spline depth curves as separate implementations
+    (`PolynomialCurve`, `SplineCurve`). MERlin keeps the tasks
+    (`merlin/analysis/depth.py`) and, in `merlin/util/depth.py`, the choice of
+    each step's curve from the options, the reading of the bead planes and
+    the tables.
   - Named `FiducialPolynomialWarp3D` in `merlin/analysis/warp.py` until
     2026-11-30. Both still load, so existing analysis files and analyses run
     before the move work unchanged.
@@ -80,10 +80,11 @@ major change was made.
     border. `z_fit_status`, `fit_quality_flags`, `rotation_status`,
     `affine_fit_status` and `bspline_fit_status` say which stacks were fitted,
     substituted or flagged.
-- `FiducialRoundRotation` (new task): One in-plane angle per imaging round,
-  shared by all FOVs, for PolyWarp's `rotation_task`; the only rotation
-  estimate. Per FOV and fiducial stack, a rigid angle on one shallow bead plane
-  (`measure_plane`): coarse shift, depth match, snr-weighted tile fit
+- `FiducialRoundRotation` (new task; source: depthwarp's `roundangle`): One
+  in-plane angle per imaging round, shared by all FOVs, for PolyWarp's
+  `rotation_task`; the only rotation estimate. Per FOV and fiducial stack, a
+  rigid angle on one shallow bead plane (`measure_plane`): coarse shift, depth
+  match, snr-weighted tile fit
   (`rotation_tiles`, `rotation_tile_min_snr`, `rotation_min_tiles`),
   `refine_passes` residual passes; angles beyond `rotation_max_degrees` are
   untrusted, and a scale is recorded as a diagnostic only. `finalize()` takes
@@ -368,7 +369,7 @@ Opt-in tasks; nothing changes unless an analysis lists them
 - `write_filtered_fovs`: Selects FOVs for filtered-image output.
 - `write_filtered_z`: Selects z planes for filtered-image output.
 
-### Registration (`merlin/analysis/warp.py`, `merlin/analysis/depth.py`)
+### Registration (`merlin/analysis/warp.py`, `merlin/analysis/depth.py`, [depthwarp](https://github.com/jiahaozhang2025/depthwarp))
 
 - `median_filter` (default true): The fiducial hot-pixel median filter, always
   applied before, can be turned off.
