@@ -84,7 +84,7 @@ misidentification rate and all of `Segment`.
   its value at the stack's outermost good samples: without it the field's
   depth curves run on beyond them and can reach hundreds of px at the frame
   border, which Decode's adaptive crop then trims from the whole FOV. Not with
-  `affine_correction` or `rotation_task`, and not with
+  `affine_correction`, and not with
   `CrossFOVCompositeWarp`, which reads the registration as a translation.
   `bspline_channels` limits the field to the listed channels' stacks.
 - `depth_fit` `pspline` with `z_depth_fit` and `xy_depth_fit` `polynomial`:

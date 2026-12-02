@@ -221,9 +221,9 @@ class FiducialDepthWarp3D(FiducialCorrelationWarp):
     affine_fit_status (residual_ppm) show how large it is.
 
     PER-FOV SMOOTH FIELD ACROSS THE FRAME THAT CHANGES WITH DEPTH
-    (bspline_correction, default off; not with affine_correction or
-    rotation_task). A gel can bend across the frame, which no linear part
-    removes. With the option on, every non-reference stack gets a field g(z)
+    (bspline_correction, default off; not with affine_correction). A gel can
+    bend across the frame, which no linear part removes. With the option on,
+    every non-reference stack gets a field g(z)
     over the frame, a uniform cubic tensor B-spline with bspline_intervals
     intervals per side, and input = p + g_z(p) + t(z), t = (xshift, yshift):
 
@@ -278,6 +278,13 @@ class FiducialDepthWarp3D(FiducialCorrelationWarp):
     gains the coefficient curves (bspline_x<k>_..., bspline_y<k>_...), and
     bspline_fit_status / bspline_samples are written (see their getters).
     finalize() does not repair g: a stack whose z was unfitted keeps g = 0.
+
+    With rotation_task the field is measured, like every other step, on the
+    planes turned back by the round angle, so g lives in that frame and the
+    angle comes after it: input = c + R(theta) (p - c + g(p)) + t(z), as for
+    a linear part. The rows keep rotation_radians and rotation_center_x/_y
+    beside the field columns, and FieldTransform applies both (it needs a
+    depthwarp whose FieldTransform carries the angle; __init__ checks).
 
     DEPTH CURVES (depth_fit). 'polynomial' (default): z, xy, the linear part's
     elements and the field's coefficients are polynomials in depth of their
@@ -877,9 +884,15 @@ class FiducialDepthWarp3D(FiducialCorrelationWarp):
                 raise ValueError('bspline_correction and affine_correction '
                                  'cannot both be on: the B-spline field holds '
                                  'the linear part')
-            if self.parameters['rotation_task']:
-                raise ValueError('bspline_correction is not implemented with '
-                                 'rotation_task')
+            # with rotation_task the round angle is applied after the field
+            # (FieldTransform's theta); a depthwarp without that would apply
+            # the field and silently drop the angle
+            if self.parameters['rotation_task'] and not getattr(
+                    FieldTransform, 'supports_rotation', False):
+                raise ValueError('bspline_correction with rotation_task needs '
+                                 'a depthwarp whose FieldTransform carries the '
+                                 'round angle (newer than 0.1.0); the '
+                                 'installed one would drop the angle')
         # bspline_channels (default unset = every stack): the data channels
         # (names or indices) whose fiducial stacks get the frame field; the
         # other stacks are not measured for it and are registered exactly as

@@ -313,11 +313,8 @@ class BsplineRecoveryTests(unittest.TestCase):
                 'PolyWarp')
         with self.assertRaises(ValueError):
             FiducialDepthWarp3D(_DataSet(), dict(
-                PARAMETERS, bspline_correction=True, rotation_task='RoundRot'),
-                'PolyWarp')
-        with self.assertRaises(ValueError):
-            FiducialDepthWarp3D(_DataSet(), dict(
                 PARAMETERS, depth_fit='cubic'), 'PolyWarp')
+        # rotation_task with the field: see test_polywarp_bspline_rotation.py
 
 
 class SplineDepthTests(unittest.TestCase):

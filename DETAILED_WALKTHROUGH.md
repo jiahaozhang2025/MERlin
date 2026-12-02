@@ -260,7 +260,11 @@ depth, and the xy samples are moved by the field's mean over the frame,
 weighted where the frame correlation's beads are, for the same reason as
 above. A stack with too few usable samples, or whose z fit failed, has no
 field and is registered exactly as without the option. The option is not
-combined with `affine_correction` or `rotation_task`. `bspline_channels`
+combined with `affine_correction`, which the field already contains. With
+`rotation_task` the field is measured, like every other step, on planes
+turned back by the round angle, and the angle is applied after it, as for a
+linear part: the round angle is pooled over every FOV, while the field is
+fitted per FOV. `bspline_channels`
 limits the field to the stacks of the listed data channels, e.g. to test a
 field on one round against the field on every round. Beyond the depths of a
 stack's good samples the coefficient curves run on across planes no sample
