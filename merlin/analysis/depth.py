@@ -890,8 +890,8 @@ class FiducialDepthWarp3D(FiducialCorrelationWarp):
             if self.parameters['rotation_task'] and not getattr(
                     FieldTransform, 'supports_rotation', False):
                 raise ValueError('bspline_correction with rotation_task needs '
-                                 'a depthwarp whose FieldTransform carries the '
-                                 'round angle (newer than 0.1.0); the '
+                                 'a depth-warp whose FieldTransform carries the '
+                                 'round angle (0.2.0 or newer); the '
                                  'installed one would drop the angle')
         # bspline_channels (default unset = every stack): the data channels
         # (names or indices) whose fiducial stacks get the frame field; the

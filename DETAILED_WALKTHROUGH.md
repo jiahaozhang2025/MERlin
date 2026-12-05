@@ -110,7 +110,7 @@ samples and extrapolates their slope, where a polynomial is held by every
 sample.
 
 The computations are a separate package,
-[depthwarp](https://github.com/jiahaozhang2025/depthwarp), with one module per step
+[depth-warp](https://github.com/jiahaozhang2025/depth-warp), with one module per step
 (rigid offset, z shift, xy shift, the linear part and the field on one plane
 pair and in depth, the round angle) and the polynomial and spline curves as
 two implementations of the same methods. The registration had grown to most of

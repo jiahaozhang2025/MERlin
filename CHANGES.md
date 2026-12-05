@@ -41,13 +41,13 @@ major change was made.
   load with their defaults, so a fragment rerun uses the new region; an
   analysis that must match an older decode sets `all` and 0.
 
-### Registration (`merlin/analysis/depth.py`, `merlin/util/depth.py`, [depthwarp](https://github.com/jiahaozhang2025/depthwarp))
+### Registration (`merlin/analysis/depth.py`, `merlin/util/depth.py`, [depth-warp](https://github.com/jiahaozhang2025/depth-warp))
 
 - `FiducialDepthWarp3D` (replaces `FiducialCorrelationWarp3D`): Registers
   every round to the first in three dimensions, per FOV and fiducial stack, for
   gel-embedded thick samples whose drift changes with depth. Every channel the
   data organization describes is registered. Options under Minor changes.
-  - Source: [jiahaozhang2025/depthwarp](https://github.com/jiahaozhang2025/depthwarp),
+  - Source: [jiahaozhang2025/depth-warp](https://github.com/jiahaozhang2025/depth-warp),
     installed with MERlin. It holds the computations, one module per step,
     with the polynomial and spline depth curves as separate implementations
     (`PolynomialCurve`, `SplineCurve`). MERlin keeps the tasks
@@ -80,7 +80,7 @@ major change was made.
     border. `z_fit_status`, `fit_quality_flags`, `rotation_status`,
     `affine_fit_status` and `bspline_fit_status` say which stacks were fitted,
     substituted or flagged.
-- `FiducialRoundRotation` (new task; source: depthwarp's `roundangle`): One
+- `FiducialRoundRotation` (new task; source: depth-warp's `roundangle`): One
   in-plane angle per imaging round, shared by all FOVs, for PolyWarp's
   `rotation_task`; the only rotation estimate. Per FOV and fiducial stack, a
   rigid angle on one shallow bead plane (`measure_plane`): coarse shift, depth
@@ -369,7 +369,7 @@ Opt-in tasks; nothing changes unless an analysis lists them
 - `write_filtered_fovs`: Selects FOVs for filtered-image output.
 - `write_filtered_z`: Selects z planes for filtered-image output.
 
-### Registration (`merlin/analysis/warp.py`, `merlin/analysis/depth.py`, [depthwarp](https://github.com/jiahaozhang2025/depthwarp))
+### Registration (`merlin/analysis/warp.py`, `merlin/analysis/depth.py`, [depth-warp](https://github.com/jiahaozhang2025/depth-warp))
 
 - `median_filter` (default true): The fiducial hot-pixel median filter, always
   applied before, can be turned off.
@@ -476,7 +476,7 @@ Opt-in tasks; nothing changes unless an analysis lists them
     `bspline_fit_status_<fov>.csv`, `bspline_samples_<fov>.csv`. Not with
     `affine_correction`. With `rotation_task` the field is measured on the
     turned-back planes and the round angle is applied after it,
-    c + R(theta) (p - c + g(p)) + t (needs depthwarp newer than 0.1.0, whose
+    c + R(theta) (p - c + g(p)) + t (needs depth-warp 0.2.0 or newer, whose
     `FieldTransform` carries the angle). `bspline_channels` (default all)
     limits the field to the stacks of the listed data channels; the others
     are registered as without it (status source `not_listed`).
