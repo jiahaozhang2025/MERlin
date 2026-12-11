@@ -969,21 +969,34 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             backgrounds, preprocessTask, decoder):
 
         t0 = time.time()
-        imageSet = preprocessTask.get_processed_image_set(
-            fov, zIndex, chromaticCorrector)
-        imageSet = imageSet.reshape(
-            (imageSet.shape[0], imageSet.shape[-2], imageSet.shape[-1]))
-        # image-space crop: trim the invalid margin before decoding
-        if self.parameters['crop_in_image_space']:
-            r0, r1, c0, c1 = self._crop_bounds(fov)
-            imageSet = imageSet[:, r0:r1, c0:c1]
+        stripHeight = self.parameters.get('decode_row_strip_height', 0)
+        if type(stripHeight) is not int or stripHeight < 0 or stripHeight % decoding.DOT_PRODUCT_ROW_BLOCK:
+            raise ValueError('decode_row_strip_height must be zero or a positive multiple of '
+                             f'{decoding.DOT_PRODUCT_ROW_BLOCK}')
+        crop = self._crop_bounds(fov) if self.parameters['crop_in_image_space'] else None
+        if stripHeight:
+            from merlin.util import stripdecode
+
+            if (self.parameters['distance_metric'] != 'dot_product'
+                    or self.parameters['use_gpu'] or not decoding.TORCH_AVAILABLE
+                    or (self.parameters['tiling_factor'] or 0) > 1):
+                raise ValueError('Row-strip decoding requires PyTorch CPU dot-product decoding without tiling')
+        else:
+            imageSet = preprocessTask.get_processed_image_set(
+                fov, zIndex, chromaticCorrector)
+            imageSet = imageSet.reshape(
+                (imageSet.shape[0], imageSet.shape[-2], imageSet.shape[-1]))
+            if crop is not None:
+                r0, r1, c0, c1 = crop
+                imageSet = imageSet[:, r0:r1, c0:c1]
         t1 = time.time()
 
         decodeMask = None
         if self.parameters['use_segmentation_mask']:
             decodeMask = self._get_segmentation_mask(fov, zIndex)
             # the mask is full-frame; cut it like the image
-            if self.parameters['crop_in_image_space']:
+            if crop is not None:
+                r0, r1, c0, c1 = crop
                 decodeMask = decodeMask[r0:r1, c0:c1]
 
         accumulatePixelTraces = self.parameters['extract_intensity_traces']
@@ -1020,8 +1033,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                     
             onTileDone = process_tile
 
-        di, pm, npt, d = decoder.decode_pixels(
-            imageSet, scaleFactors, backgrounds,
+        decodeOptions = dict(
             lowPassSigma=0,
             tilingOverlap=self.parameters['tiling_overlap'],
             magnitudeThreshold=self.parameters['magnitude_threshold'],
@@ -1029,14 +1041,34 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             distanceMetric=self.parameters['distance_metric'],
             softmaxTemperature=self.parameters['softmax_temperature'],
             decodeChunkSize=self.parameters['decode_chunk_size'],
+            dotProductBackend='blocked' if stripHeight else self.parameters.get('dot_product_backend', 'torch'),
             nnAlgorithm=self.parameters.get('nn_algorithm', 'brute'),
-            decodeMask = decodeMask,
             tilingNumThreads = self._thread_allocation()[1],
             neighborNumJobs = self._thread_allocation()[2],
             useGpu = self.parameters['use_gpu'],
             tilingFactor = self.parameters['tiling_factor'],
             accumulatePixelTraces = accumulatePixelTraces,
             onTileDone = onTileDone)
+        if stripHeight:
+            decodeTimings = {}
+
+            def decode_band(images, rows):
+                mask = None if decodeMask is None else decodeMask[rows]
+                decoded = decoder.decode_pixels(images, scaleFactors, backgrounds,
+                                                decodeMask=mask, **decodeOptions)
+                for stage, seconds in decoder.last_decode_timings.items():
+                    decodeTimings[stage] = decodeTimings.get(stage, 0.0) + seconds
+                return decoded
+
+            (di, pm, npt, d), preprocessingSeconds = stripdecode.decode_plane(
+                preprocessTask, fov, zIndex, chromaticCorrector, crop, stripHeight, decode_band)
+            decoder.last_decode_timings = decodeTimings
+            # The stages are interleaved. Keep the existing timing buckets
+            # by adding up preprocessing intervals across all the strips.
+            t1 += preprocessingSeconds
+        else:
+            di, pm, npt, d = decoder.decode_pixels(
+                imageSet, scaleFactors, backgrounds, decodeMask=decodeMask, **decodeOptions)
         
         t2 = time.time()
         

@@ -103,6 +103,9 @@ except ImportError:
 Back to Decoder class
 """
 
+DOT_PRODUCT_ROW_BLOCK = 32
+
+
 class PixelBasedDecoder(object):
 
     def __init__(self, codebook: mcodebook.Codebook,
@@ -210,6 +213,66 @@ class PixelBasedDecoder(object):
 
         return best_indices, best_dists, top1_probability
                        
+    def _decode_dot_product_blocks(
+            self, images, scaleFactors, backgrounds, distanceThreshold,
+            magnitudeThreshold, decodeMask, chunkSize, returnTraces):
+        """Scale, normalize and match one block of image rows at a time."""
+        bitCount, rows, cols = images.shape
+        rowBlock = DOT_PRODUCT_ROW_BLOCK
+        decoded = np.full((rows, cols), -1, dtype=np.int32)
+        distances = np.full((rows, cols), 2.0, dtype=np.float32)
+        magnitudes = np.empty((rows, cols), dtype=np.float32)
+        normalized = (np.empty(images.shape, dtype=np.float32)
+                      if returnTraces else None)
+        weights = torch.from_numpy(
+            self._decodingMatrix.astype(np.float32, copy=False)).T
+        rowIndexes = np.arange(min(chunkSize, rowBlock * cols))
+        scaleSeconds = 0.0
+        matchSeconds = 0.0
+
+        with torch.inference_mode():
+            for firstRow in range(0, rows, rowBlock):
+                endRow = min(firstRow + rowBlock, rows)
+                started = time.perf_counter()
+                block = images[:, firstRow:endRow].astype(np.float32, copy=False)
+                residual = np.subtract(block, backgrounds[:, None, None])
+                scaled = np.empty(block.shape, dtype=np.float32)
+                np.divide(residual, scaleFactors[:, None, None], out=scaled)
+                del residual
+                norms = np.linalg.norm(scaled, axis=0)
+                norms[norms == 0] = 1.0
+                magnitudes[firstRow:endRow] = norms
+                active = norms.ravel() >= magnitudeThreshold
+                if decodeMask is not None:
+                    active &= decodeMask[firstRow:endRow].ravel() > 0
+
+                if normalized is not None:
+                    np.divide(scaled, norms, out=scaled)
+                    normalized[:, firstRow:endRow] = scaled
+                traces = scaled.reshape(bitCount, -1).T[active]
+                if normalized is None:
+                    traces /= norms.ravel()[active, None]
+                scaleSeconds += time.perf_counter() - started
+
+                started = time.perf_counter()
+                bestIndices = np.empty(len(traces), dtype=np.int32)
+                bestDistances = np.empty(len(traces), dtype=np.float32)
+                for start in range(0, len(traces), chunkSize):
+                    stop = min(start + chunkSize, len(traces))
+                    scores = (torch.from_numpy(traces[start:stop]) @ weights).numpy()
+                    choices = scores.argmax(axis=1)
+                    bestScores = torch.from_numpy(scores[rowIndexes[:stop - start], choices])
+                    dist = torch.sqrt(torch.clamp(2.0 * (1.0 - bestScores), min=0.0)).numpy()
+                    bestIndices[start:stop] = np.where(dist > distanceThreshold, -1, choices)
+                    bestDistances[start:stop] = dist
+                decoded[firstRow:endRow].ravel()[active] = bestIndices
+                distances[firstRow:endRow].ravel()[active] = bestDistances
+                matchSeconds += time.perf_counter() - started
+
+        self.last_decode_timings.update(
+            scale_normalize_seconds=scaleSeconds, decode_core_seconds=matchSeconds)
+        return decoded, magnitudes, normalized, distances
+
     def decode_pixels(self, imageData: np.ndarray,
                       scaleFactors: np.ndarray=None,
                       backgrounds: np.ndarray=None,
@@ -227,7 +290,8 @@ class PixelBasedDecoder(object):
                       onTileDone = None,
                       tilingNumThreads = 1,
                       neighborNumJobs = -1,
-                      tilingOverlap = None):
+                      tilingOverlap = None,
+                      dotProductBackend: str = 'torch'):
         """Assign barcodes to the pixels in the provided image stock.
 
         Each pixel is assigned to the nearest barcode from the codebook if
@@ -254,6 +318,10 @@ class PixelBasedDecoder(object):
                 applied to the images prior to decoding.
             tilingOverlap: (Optional) Buffer size for tile overlaps. if None,
                 defaults to 2x filter size.
+            dotProductBackend: 'blocked' streams row blocks for PyTorch
+                dot-product decoding with lowPassSigma=0. It returns None
+                for the trace map when accumulatePixelTraces is False.
+                Other metrics and filtering use the existing implementation.
             
         Returns:
             Four results are returned as a tuple (decodedImage, pixelMagnitudes,
@@ -269,6 +337,8 @@ class PixelBasedDecoder(object):
         """
         self.last_decode_timings = {}
         self.last_softmax_top1_probability = None
+        if dotProductBackend not in ('torch', 'blocked'):
+            raise ValueError('dotProductBackend must be torch or blocked')
 
         if tilingFactor is not None and tilingFactor > 1:
             image_shape = imageData.shape[1:]
@@ -353,7 +423,8 @@ class PixelBasedDecoder(object):
                     useGpu=useGpu, 
                     tilingFactor=None,
                     tilingNumThreads=1,
-                    neighborNumJobs=inner_neighborNumJobs
+                    neighborNumJobs=inner_neighborNumJobs,
+                    dotProductBackend=dotProductBackend
                 )
                 
                 # Offsets relative to the padded tile
@@ -413,6 +484,15 @@ class PixelBasedDecoder(object):
             scaleFactors = self._scaleFactors
         if backgrounds is None:
             backgrounds = self._backgrounds
+
+        if (dotProductBackend == 'blocked' and distanceMetric == 'dot_product'
+                and lowPassSigma == 0 and TORCH_AVAILABLE):
+            chunkSize = int(decodeChunkSize)
+            if chunkSize < 1:
+                raise ValueError('decodeChunkSize must be positive')
+            return self._decode_dot_product_blocks(
+                imageData, scaleFactors, backgrounds, distanceThreshold,
+                magnitudeThreshold, decodeMask, chunkSize, accumulatePixelTraces)
              
         # the dimensions are num_bits x image_rows x image_cols
         t0 = time.perf_counter()

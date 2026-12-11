@@ -20,6 +20,25 @@ matrix. Processing the pixels in chunks caps that matrix's size, so memory stays
 bounded on large images and many concurrent planes. The value affects speed and
 memory only, never the result.
 
+**`dot_product_backend: blocked`** (optional). In a `Decode` task, this
+processes groups of image rows through scaling, normalization, and PyTorch
+dot-product matching. NumPy selects the winning codeword from each score row.
+For one-core jobs, start with `per_z_slice_num_threads: 1`,
+`torch_num_threads: 1`, and `decode_chunk_size: 2048`. The default backend
+is `torch`. Other distance metrics use their existing implementations.
+
+**`decode_row_strip_height: 256`** (optional). After chromatic correction,
+Decode applies round translation and local filters one row strip at a time,
+then feeds each strip to the CPU PyTorch dot-product decoder. Strip boundaries
+include the neighboring rows needed by the spatial filters. Spot extraction
+uses the assembled plane, including spots that cross strip boundaries. Use a
+multiple of 32 to align strips with decoder row blocks. Zero selects full-plane
+processing. This mode needs the native extension built by MERlin's installation
+and a `DeconvolutionPreprocess` task using 2D `FiducialCorrelationWarp`, with
+FFT filtering, global threshold subtraction, deconvolution, boundary smoothing,
+and hot-pixel correction disabled. For a one-core job set
+`per_z_slice_num_threads: 1` and `torch_num_threads: 1`.
+
 **`softmax`, `softmax_dot_product`, `softmax_temperature`**. Besides the best
 codeword, these modes compute a softmax over the dot products, which gives each
 pixel the probability of its top codeword. `softmax_temperature` sets how sharp

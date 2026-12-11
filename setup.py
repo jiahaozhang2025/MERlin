@@ -1,0 +1,11 @@
+import os
+
+from setuptools import Extension, setup
+
+
+# Preserve the interpolation arithmetic used by scikit-image.
+float_flags = ["/fp:strict"] if os.name == "nt" else ["-ffp-contract=off"]
+setup(ext_modules=[
+    Extension("merlin.util._strip_warp", ["merlin/util/_strip_warp.c"],
+              extra_compile_args=float_flags, optional=True),
+])
