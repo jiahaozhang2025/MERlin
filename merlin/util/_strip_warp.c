@@ -6,7 +6,18 @@
 #include <stdint.h>
 #include <string.h>
 
-static inline float finish_pixel(double value, double minimum, double maximum, int integer_camera) {
+/* Keep the default executable on older nodes. Only enter the specialized
+   functions after checking CPU support at module initialization. */
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && \
+        __GNUC__ >= 8 && !defined(__clang__)
+#define HAVE_WIDE_KERNELS
+#define WIDE __attribute__((target("avx512f,avx512bw,avx512vl,fma")))
+#define KERNEL static inline __attribute__((always_inline))
+#else
+#define KERNEL static inline
+#endif
+
+KERNEL float finish_pixel(double value, double minimum, double maximum, int integer_camera) {
     if (value < minimum) {
         value = minimum;
     }
@@ -24,16 +35,20 @@ static inline float finish_pixel(double value, double minimum, double maximum, i
 }
 
 #define DEFINE_TRANSLATION(NAME, PIXEL, INTEGER_CAMERA) \
-static void horizontal_##NAME(const PIXEL *row, int width, const int *left, \
+KERNEL void horizontal_##NAME(const PIXEL *row, int width, const int *left, \
                               const int *right, const double *fraction, \
                               int first, int stop, double *out) { \
     if (!row) { \
         memset(out, 0, (size_t)width * sizeof(*out)); \
         return; \
     } \
-    for (int x = first; x < stop; x++) { \
-        const int src = left[first] + (x - first); \
-        out[x] = (1.0 - fraction[x]) * row[src] + fraction[x] * row[src + 1]; \
+    if (first < stop) { \
+        const PIXEL *start = row + left[first]; \
+        const double *weights = fraction + first; \
+        double *dest = out + first; \
+        for (size_t i = 0; i < (size_t)(stop - first); i++) { \
+            dest[i] = (1.0 - weights[i]) * start[i] + weights[i] * start[i + 1]; \
+        } \
     } \
     for (int x = 0; x < width; x++) { \
         if (x == first && stop > first) { \
@@ -45,7 +60,7 @@ static void horizontal_##NAME(const PIXEL *row, int width, const int *left, \
         out[x] = (1.0 - fraction[x]) * a + fraction[x] * b; \
     } \
 } \
-static void translate_strip_##NAME(const PIXEL *image, int rows, int width, \
+KERNEL void translate_strip_##NAME(const PIXEL *image, int rows, int width, \
                             const int *left, const int *right, const double *fraction_x, \
                             const int *top, const int *bottom, const double *fraction_y, \
                             double *scratch, double minimum, double maximum, float *output) { \
@@ -109,7 +124,7 @@ static double sample(const uint16_t *input, int width, int height, int x, int y)
 
 #define BLOCK 32
 
-static void warp_affine_u16(const uint16_t *input, int height, int width,
+KERNEL void warp_affine_u16(const uint16_t *input, int height, int width,
                      const double *matrix, const double *column_x,
                      const double *column_y, const int32_t *blocks,
                      double *output, double range[2]) {
@@ -131,12 +146,16 @@ static void warp_affine_u16(const uint16_t *input, int height, int width,
                 blocks += 2;
                 if (x0 >= 0 && x0 < width - BLOCK && y0 >= 0 && y0 < height - 1) {
                     const uint16_t *p = input + (size_t)y0 * width + x0;
-                    for (int i = 0; i < BLOCK; i++) {
-                        const double dx = column_x[col+i] + offset_x + matrix[2] - (x0+i);
-                        const double dy = column_y[col+i] + offset_y + matrix[5] - y0;
-                        const double upper = (1.0 - dx) * p[i] + dx * p[i+1];
-                        const double lower = (1.0 - dx) * p[(size_t)width+i] + dx * p[(size_t)width+i+1];
-                        result[col+i] = (1.0 - dy) * upper + dy * lower;
+                    const uint16_t *q = p + width;
+                    const double *xs = column_x + col;
+                    const double *ys = column_y + col;
+                    double *dest = result + col;
+                    for (unsigned i = 0; i < BLOCK; i++) {
+                        const double dx = xs[i] + offset_x + matrix[2] - (x0 + (int)i);
+                        const double dy = ys[i] + offset_y + matrix[5] - y0;
+                        const double upper = (1.0 - dx) * p[i] + dx * p[i + 1];
+                        const double lower = (1.0 - dx) * q[i] + dx * q[i + 1];
+                        dest[i] = (1.0 - dy) * upper + dy * lower;
                     }
                     col += BLOCK;
                     continue;
@@ -235,7 +254,7 @@ static int valid_indices(const int *values, int length, int upper) {
     return 1;
 }
 
-static PyObject *py_affine_u16(PyObject *self, PyObject *args) {
+KERNEL PyObject *py_affine_u16(PyObject *self, PyObject *args) {
     int height, width;
     PyObject *objects[6];
     Py_buffer views[6] = {0};
@@ -261,7 +280,7 @@ static PyObject *py_affine_u16(PyObject *self, PyObject *args) {
     return Py_BuildValue("(dd)", range[0], range[1]);
 }
 
-static PyObject *py_translate_strip(PyObject *self, PyObject *args) {
+KERNEL PyObject *py_translate_strip(PyObject *self, PyObject *args) {
     int height, width, rows, itemsize;
     double minimum, maximum;
     PyObject *objects[9];
@@ -305,16 +324,120 @@ static PyObject *py_translate_strip(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+#ifdef HAVE_WIDE_KERNELS
+/* The 13-tap Gaussian used for sigma=3. Keep the last 13 horizontally
+   filtered rows, then subtract the vertical result from the original row.
+   OpenCV on supported builds accumulates the row from left to right and
+   the symmetric column from the center out. The Python caller checks this
+   rounding convention before using the specialization. */
+#include <immintrin.h>
+
+static WIDE void highpass13(float *image, int height, int width,
+                            const float *weights, float *scratch) {
+    float *padded = scratch + (size_t)13 * width + 16;
+    for (int y = -6; y < height; y++) {
+        int next = y + 6;
+        if (next < height) {
+            const float *source = image + (size_t)next * width;
+            float *row = scratch + (size_t)(next % 13) * width;
+            for (int j = 1; j <= 6; j++) {
+                padded[-j] = source[0];
+                padded[width - 1 + j] = source[width - 1];
+            }
+            memcpy(padded, source, width * sizeof(float));
+            for (int x = 0; x < width; x += 16) {
+                __m512 sum = _mm512_setzero_ps();
+                for (int j = 0; j < 13; j++) {
+                    sum = _mm512_fmadd_ps(_mm512_loadu_ps(padded + x + j - 6),
+                                          _mm512_set1_ps(weights[j]), sum);
+                }
+                _mm512_storeu_ps(row + x, sum);
+            }
+        }
+        if (y < 0) continue;
+        const float *rows[13];
+        for (int j = 0; j < 13; j++) {
+            int r = y + j - 6;
+            if (r < 0) r = 0;
+            if (r >= height) r = height - 1;
+            rows[j] = scratch + (size_t)(r % 13) * width;
+        }
+        float *dst = image + (size_t)y * width;
+        for (int x = 0; x < width; x += 16) {
+            __m512 sum = _mm512_mul_ps(_mm512_loadu_ps(rows[6] + x),
+                                        _mm512_set1_ps(weights[6]));
+            for (int j = 1; j <= 6; j++) {
+                __m512 pair = _mm512_add_ps(_mm512_loadu_ps(rows[6 - j] + x),
+                                            _mm512_loadu_ps(rows[6 + j] + x));
+                sum = _mm512_fmadd_ps(pair, _mm512_set1_ps(weights[6 + j]), sum);
+            }
+            _mm512_storeu_ps(dst + x, _mm512_sub_ps(_mm512_loadu_ps(dst + x), sum));
+        }
+    }
+}
+
+static PyObject *py_highpass13(PyObject *self, PyObject *args) {
+    int height, width;
+    PyObject *objects[2];
+    Py_buffer views[2] = {0};
+    if (!PyArg_ParseTuple(args, "OOii", &objects[0], &objects[1], &height, &width)
+        || !valid_shape(height, width)) return NULL;
+    if (width % 16 || width > INT_MAX - 16 || height > INT_MAX - 6) {
+        PyErr_SetString(PyExc_ValueError, "Unsupported highpass dimensions");
+        return NULL;
+    }
+    const Py_ssize_t lengths[] = {13 * 4, 4 * (Py_ssize_t)height * width};
+    if (!acquire_buffers(objects, views, lengths, 2, 1)) {
+        release_buffers(views, 2);
+        return NULL;
+    }
+    float *scratch = PyMem_Malloc(((size_t)14 * width + 32) * sizeof(float));
+    if (!scratch) {
+        release_buffers(views, 2);
+        return PyErr_NoMemory();
+    }
+    Py_BEGIN_ALLOW_THREADS
+    highpass13(views[1].buf, height, width, views[0].buf, scratch);
+    Py_END_ALLOW_THREADS
+    PyMem_Free(scratch);
+    release_buffers(views, 2);
+    Py_RETURN_NONE;
+}
+
+static WIDE PyObject *wide_affine(PyObject *self, PyObject *args) {
+    return py_affine_u16(self, args);
+}
+
+static WIDE PyObject *wide_translate(PyObject *self, PyObject *args) {
+    return py_translate_strip(self, args);
+}
+#endif
+
 static PyMethodDef methods[] = {
     {"affine_u16", py_affine_u16, METH_VARARGS, "Resample a uint16 image."},
     {"translate_strip", py_translate_strip, METH_VARARGS, "Translate a strip using full-image coordinates."},
     {NULL, NULL, 0, NULL}
 };
 
+#ifdef HAVE_WIDE_KERNELS
+static PyMethodDef wide_methods[] = {
+    {"affine_u16", wide_affine, METH_VARARGS, "Resample a uint16 image."},
+    {"translate_strip", wide_translate, METH_VARARGS, "Translate a strip."},
+    {"highpass13", py_highpass13, METH_VARARGS, "Subtract a separable 13-tap blur in place."},
+    {NULL, NULL, 0, NULL}
+};
+#endif
+
 static struct PyModuleDef module = {
     PyModuleDef_HEAD_INIT, "_strip_warp", NULL, -1, methods
 };
 
 PyMODINIT_FUNC PyInit__strip_warp(void) {
+#ifdef HAVE_WIDE_KERNELS
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma")) {
+        module.m_methods = wide_methods;
+    }
+#endif
     return PyModule_Create(&module);
 }

@@ -106,7 +106,9 @@ class _Translation:
         self.y = _axis_plan(self.height, float(dy))
         self.scratch = np.empty(2 * self.width, dtype=np.float64)
         if extrema is None:
-            extrema = float(image.min()), float(image.max())
+            # Camera flips can leave negative strides on the original frame.
+            # Reduce the contiguous copy we already use for sampling.
+            extrema = float(self.image.min()), float(self.image.max())
         self.minimum, self.maximum = extrema
         if not np.isfinite((self.minimum, self.maximum)).all():
             raise ValueError("Row-strip decoding requires finite readouts")
@@ -153,7 +155,21 @@ def _check_preprocess(task, correction):
         raise ValueError("Row-strip decoding requires rigid or identity chromatic correction")
 
 
-def _filter_strip(task, image):
+@lru_cache(maxsize=4)
+def _highpass13_weights(width, optimized):
+    """Check this OpenCV build's accumulation order against the fused filter."""
+    if not hasattr(_strip_warp, "highpass13") or not optimized or width % 16:
+        return None
+    kernel = cv2.getGaussianKernel(13, 3, cv2.CV_32F)
+    trial = np.random.default_rng(81).uniform(0, 65535, (33, width)).astype(np.float32)
+    expected = trial - cv2.GaussianBlur(trial, (13, 13), 3, borderType=cv2.BORDER_REPLICATE)
+    _strip_warp.highpass13(kernel, trial, *trial.shape)
+    if np.array_equal(trial.view(np.uint32), expected.view(np.uint32)):
+        return kernel
+    return None
+
+
+def _filter_strip(task, image, *, region=None, out=None):
     """Apply only the local stages allowed by _check_preprocess.
 
     Translation returns a private float32 buffer. Reuse it for the
@@ -161,17 +177,29 @@ def _filter_strip(task, image):
     """
     if task._highPassSigma:
         sigma = task._highPassSigma
-        size = int(2 * np.ceil(2 * sigma) + 1)
-        blurred = cv2.GaussianBlur(image, (size, size), sigma, borderType=cv2.BORDER_REPLICATE)
-        np.subtract(image, blurred, out=image)
+        weights = (_highpass13_weights(image.shape[1], cv2.useOptimized())
+                   if sigma == 3 and image.shape[0] >= 13 else None)
+        if weights is not None:
+            _strip_warp.highpass13(weights, image, *image.shape)
+        else:
+            size = int(2 * np.ceil(2 * sigma) + 1)
+            blurred = cv2.GaussianBlur(image, (size, size), sigma, borderType=cv2.BORDER_REPLICATE)
+            np.subtract(image, blurred, out=image)
         if task._highPassClip and task._clipStage == "highpass":
             np.maximum(image, 0, out=image)
     if task._lowPassSigma:
         sigma = task._lowPassSigma
         size = int(2 * np.ceil(2 * sigma) + 1)
         image = cv2.GaussianBlur(image, (size, size), sigma, borderType=cv2.BORDER_REPLICATE)
+    # Rectification after the last blur is pointwise. Skip the halo and
+    # write directly into the decoder band instead of making a second pass.
+    if region is not None:
+        image = image[region]
     if task._highPassClip and task._clipStage == "lowpass":
-        np.maximum(image, 0, out=image)
+        return np.maximum(image, 0, out=image if out is None else out)
+    if out is not None:
+        np.copyto(out, image)
+        return out
     return image
 
 
@@ -207,9 +235,10 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band):
         last = min(image_height, r0 + stop + halo)
         inner = slice(r0 + row - first, r0 + stop - first)
         band = np.empty((len(channels), stop - row, cols), dtype=np.float32)
+        region = (inner, slice(c0, c1))
         for index, plan in enumerate(plans):
             aligned = plan.read(first, last)
-            band[index] = _filter_strip(task, aligned)[inner, c0:c1]
+            _filter_strip(task, aligned, region=region, out=band[index])
         processing_seconds += perf_counter() - started
 
         decoded = decode_band(band, slice(row, stop))

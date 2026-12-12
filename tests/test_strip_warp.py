@@ -82,6 +82,38 @@ class StripWarpTest(unittest.TestCase):
                     actual = stripdecode._filter_strip(task, image.copy())
                     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
+    def test_strip_region_matches_full_filter_and_preserves_neighbors(self):
+        from merlin.analysis.preprocess import DeconvolutionPreprocess
+        task = object.__new__(DeconvolutionPreprocess)
+        task.parameters = {"lowpass_after_deconvolution": True, "decon_filter_size": 0}
+        task._deconIterations = task._deconSigma = task._fftHighPassSigma = 0
+        task._thresholdSubtractN, task._thresholdSubtractMode = 0, "none"
+        rng = np.random.default_rng(31)
+        for shape in ((272, 3200), (145, 96), (13, 16), (12, 64), (31, 103)):
+            image = rng.uniform(2000, 2100, shape).astype(np.float32)
+            image[0, ::3] = 65535
+            image[-1, 1::3] = 0
+            region = (slice(2, -2), slice(3, -3))
+            for hp, lp, clip, stage in ((3, 1, True, "lowpass"), (3, 0, True, "lowpass"),
+                                         (3, 0, False, "highpass"), (3, 1, True, "highpass"),
+                                         (1.5, 0, True, "lowpass")):
+                task._highPassSigma, task._lowPassSigma = hp, lp
+                task._highPassClip, task._clipStage = clip, stage
+                with self.subTest(shape=shape, hp=hp, lp=lp, clip=clip, stage=stage):
+                    expected = task._preprocess_image(image)[region]
+                    target = np.full((3, *expected.shape), -1, dtype=np.float32)
+                    stripdecode._filter_strip(task, image.copy(), region=region, out=target[1])
+                    np.testing.assert_array_equal(target[1].view(np.uint32), expected.view(np.uint32))
+                    self.assertTrue(np.all(target[[0, 2]] == -1))
+
+    def test_highpass_kernel_fallback(self):
+        self.assertIsNone(stripdecode._highpass13_weights(3200, False))
+        self.assertIsNone(stripdecode._highpass13_weights(31, True))
+        if hasattr(stripdecode._strip_warp, "highpass13"):
+            kernel = np.ones(13, dtype=np.float32)
+            with self.assertRaises(ValueError):
+                stripdecode._strip_warp.highpass13(kernel, np.empty((17, 31), np.float32), 17, 31)
+
     def test_chromatic_affine_matches_stock(self):
         source = np.arange(63, dtype=np.uint16).reshape(7, 9)[:, ::-1] + 75
         mapping = transform.EuclideanTransform(rotation=0.025, translation=(1.2, -0.4))

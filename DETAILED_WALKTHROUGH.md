@@ -49,6 +49,18 @@ required before producing a private float32 strip for the spatial filters.
 Rebuild the native extension when updating an existing checkout, for example
 with `python setup.py build_ext --inplace --force` in the MERlin environment.
 
+On x86-64 Linux, GCC 8 or later also builds kernels for CPUs with AVX-512F,
+BW, VL and FMA. The extension selects the implementation at import. For
+`highpass_sigma: 3`, the fast path stores 13 rows of the horizontal Gaussian
+in a circular buffer and subtracts the vertical blur as each row is ready.
+It uses the installed OpenCV Gaussian coefficients. A bitwise comparison
+against OpenCV on a test strip checks the accumulation order once per cached
+width. The ordinary OpenCV filter remains in use if the check fails, if
+OpenCV optimizations are disabled, if the width is not a multiple of 16,
+if fewer than 13 rows are available, or if the CPU lacks these instructions.
+The final clipping step can write directly into the cropped decoder input.
+These optimizations require no change to the analysis parameters.
+
 **`softmax`, `softmax_dot_product`, `softmax_temperature`**. Besides the best
 codeword, these modes compute a softmax over the dot products, which gives each
 pixel the probability of its top codeword. `softmax_temperature` sets how sharp
