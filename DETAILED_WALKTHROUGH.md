@@ -39,6 +39,16 @@ FFT filtering, global threshold subtraction, deconvolution, boundary smoothing,
 and hot-pixel correction disabled. For a one-core job set
 `per_z_slice_num_threads: 1` and `torch_num_threads: 1`.
 
+Strip decoding keeps chromatic correction and round translation as two
+separate bilinear interpolations. For a shared color transform it caches
+the source origin of each group of 32 consecutive pixels that samples the
+same two source rows at unit stride. The other pixels use the general affine
+calculation. Each 3200 by 3200 map uses about 2.44 MiB, with up to four maps
+cached per process. Translation still truncates camera data to uint16 where
+required before producing a private float32 strip for the spatial filters.
+Rebuild the native extension when updating an existing checkout, for example
+with `python setup.py build_ext --inplace --force` in the MERlin environment.
+
 **`softmax`, `softmax_dot_product`, `softmax_temperature`**. Besides the best
 codeword, these modes compute a softmax over the dot products, which gives each
 pixel the probability of its top codeword. `softmax_temperature` sets how sharp
