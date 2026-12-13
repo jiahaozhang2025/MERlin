@@ -1,0 +1,132 @@
+{
+  "_comment": [
+    "MOp MERFISH example for a seven-plane acquisition with 2D fiducial translations.",
+    "Use the acquisition's own data organization, microscope calibration, positions and codebook.",
+    "The Optimize loop runs one worker by default. See mop.md for the reference settings and resource notes."
+  ],
+  "analysis_tasks": [
+    {
+      "task": "SimpleGlobalAlignment",
+      "module": "merlin.analysis.globalalign",
+      "analysis_name": "GlobalAlign",
+      "parameters": {}
+    },
+    {
+      "task": "FiducialCorrelationWarp",
+      "module": "merlin.analysis.warp",
+      "analysis_name": "RigidWarp",
+      "parameters": {
+        "highpass_sigma": 3,
+        "write_fiducial_images": false,
+        "write_aligned_images": false,
+        "register_3d": false,
+        "boundary_smooth": false,
+        "median_filter": true,
+        "sparse_bead_fix": false
+      }
+    },
+    {
+      "task": "DeconvolutionPreprocess",
+      "module": "merlin.analysis.preprocess",
+      "analysis_name": "Preprocess",
+      "parameters": {
+        "warp_task": "RigidWarp",
+        "highpass_sigma": 3,
+        "decon_sigma": 0,
+        "decon_iterations": 0,
+        "save_pixel_histogram": false,
+        "codebook_index": 0,
+        "lowpass_sigma": 1,
+        "highpass_clip": true,
+        "clip_stage": "lowpass",
+        "fft_highpass_sigma": 0,
+        "preprocess_threads": 1
+      }
+    },
+    {
+      "task": "OptimizeLoop",
+      "module": "merlin.analysis.optimize",
+      "analysis_name": "Optimize",
+      "parameters": {
+        "preprocess_task": "Preprocess",
+        "warp_task": "RigidWarp",
+        "area_threshold": 5,
+        "fov_per_iteration": 12,
+        "crop_width": 100,
+        "optimize_chromatic_correction": true,
+        "iterations": 10,
+        "random_seed_start": 1,
+        "num_workers": 1,
+        "scale_factor_region": "crop",
+        "initial_scale_factors": "ones",
+        "scale_factor_source": "barcodes",
+        "normalize_scale_factors": true,
+        "optimize_background": false,
+        "adaptive_crop": true,
+        "adaptive_crop_channels": "codebook",
+        "adaptive_edge_margin": 2,
+        "distance_metric": "dot_product",
+        "distance_threshold": 0.5176,
+        "optimize_magnitude_threshold": 1,
+        "chromatic_from_fragments": true,
+        "chromatic_on_preprocessed": false,
+        "write_decoded_images": false
+      }
+    },
+    {
+      "task": "Decode",
+      "module": "merlin.analysis.decode",
+      "analysis_name": "Decode",
+      "parameters": {
+        "preprocess_task": "Preprocess",
+        "optimize_task": "Optimize",
+        "global_align_task": "GlobalAlign",
+        "minimum_area": 2,
+        "crop_width": 100,
+        "distance_threshold": 0.8,
+        "remove_z_duplicated_barcodes": false,
+        "resumable_z_decoding": false,
+        "per_z_slice_num_threads": 1,
+        "extract_intensity_traces": true,
+        "torch_num_threads": 1,
+        "distance_metric": "dot_product",
+        "magnitude_threshold": 0,
+        "crop_in_image_space": true,
+        "adaptive_crop": true,
+        "adaptive_crop_channels": "codebook",
+        "adaptive_edge_margin": 2,
+        "decode_z_index": null,
+        "write_decoded_images": true,
+        "write_images_seed": 1
+      }
+    },
+    {
+      "task": "GenerateAdaptiveThreshold",
+      "module": "merlin.analysis.filterbarcodes",
+      "analysis_name": "Threshold",
+      "parameters": {
+        "decode_task": "Decode",
+        "run_after_task": "Decode",
+        "intensity_bins": 20,
+        "distance_bins": 20,
+        "area_bins": 20,
+        "intensity_transform": "log10",
+        "threshold_solver_method": "cumulative_bins",
+        "overshoot_toward_target": false
+      }
+    },
+    {
+      "task": "AdaptiveFilterBarcodes",
+      "module": "merlin.analysis.filterbarcodes",
+      "analysis_name": "Filter05",
+      "parameters": {
+        "decode_task": "Decode",
+        "adaptive_task": "Threshold",
+        "misidentification_rate": 0.05,
+        "remove_z_duplicated_barcodes": false,
+        "write_filtered_images": true,
+        "write_images_seed": 1
+      }
+    }
+  ]
+}
