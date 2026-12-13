@@ -13,6 +13,10 @@ except ImportError:
     _strip_warp = None
 
 
+class UnsupportedStripInput(ValueError):
+    """The recipe or source requires full-plane preprocessing."""
+
+
 @lru_cache(maxsize=128)
 def _axis_plan(length, shift):
     positions = np.arange(length, dtype=np.float64) + shift
@@ -100,9 +104,9 @@ class _Translation:
                 or not np.array_equal(matrix[:, :2], np.eye(3)[:, :2])
                 or not np.isfinite(matrix[:2, 2]).all()
                 or np.any(np.abs(matrix[:2, 2]) >= 1e8)):
-            raise ValueError("Row-strip decoding needs a pure round translation")
+            raise UnsupportedStripInput("Row-strip decoding needs a pure round translation")
         if image.ndim != 2 or image.dtype not in (np.dtype("uint16"), np.dtype("float64")):
-            raise ValueError("Row-strip decoding needs uint16 or float64 2D readouts")
+            raise UnsupportedStripInput("Row-strip decoding needs uint16 or float64 2D readouts")
         self.image = _camera_copy(image)
         self.height, self.width = image.shape
         dx, dy = matrix[:2, 2]
@@ -118,7 +122,7 @@ class _Translation:
             extrema = float(self.image.min()), float(self.image.max())
         self.minimum, self.maximum = extrema
         if not np.isfinite((self.minimum, self.maximum)).all():
-            raise ValueError("Row-strip decoding requires finite readouts")
+            raise UnsupportedStripInput("Row-strip decoding requires finite readouts")
         # scikit-image admits zero into the clipping range only if it
         # occurs in the output. Check the interpolation support globally.
         if self.minimum > 0 or self.maximum < 0:
@@ -151,15 +155,27 @@ def _check_preprocess(task, correction):
             or task.warpTask.parameters["register_3d"]
             or task.warpTask.parameters["boundary_smooth"]
             or task.parameters.get("hot_pixel_task")):
-        raise ValueError("Row-strip decoding requires standard 2D FiducialCorrelationWarp "
-                         "and DeconvolutionPreprocess without boundary smoothing or hot-pixel correction")
+        raise UnsupportedStripInput(
+            "Row-strip decoding requires standard 2D FiducialCorrelationWarp "
+            "and DeconvolutionPreprocess without boundary smoothing or hot-pixel correction")
     if task._fftHighPassSigma or (task._thresholdSubtractMode != "none" and task._thresholdSubtractN):
-        raise ValueError("Row-strip decoding requires local spatial filters")
+        raise UnsupportedStripInput("Row-strip decoding requires local spatial filters")
     if task._deconIterations > 0 and task._deconSigma > 0 and task.parameters["decon_filter_size"] > 0:
-        raise ValueError("Row-strip decoding requires deconvolution to be disabled")
+        raise UnsupportedStripInput("Row-strip decoding requires deconvolution to be disabled")
     if correction is not None and type(correction) not in (
             aberration.IdentityChromaticCorrector, aberration.RigidChromaticCorrector):
-        raise ValueError("Row-strip decoding requires rigid or identity chromatic correction")
+        raise UnsupportedStripInput("Row-strip decoding requires rigid or identity chromatic correction")
+
+
+def supports_preprocess(task, correction):
+    """Check eligibility before opening any read-ahead streams."""
+    if _strip_warp is None:
+        return False
+    try:
+        _check_preprocess(task, correction)
+    except UnsupportedStripInput:
+        return False
+    return True
 
 
 @lru_cache(maxsize=4)

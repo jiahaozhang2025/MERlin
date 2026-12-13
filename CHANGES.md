@@ -9,10 +9,27 @@ major change was made.
 
 ### Decode (`merlin/analysis/decode.py`, `merlin/util/decoding.py`)
 
-- `distance_metric`: Defaults to chunked `dot_product` matrix-multiplication
-  decoding, with optional `softmax` and `softmax_dot_product` modes.
-- `decode_chunk_size`: Limits the number of pixel traces processed in each
-  matrix multiplication to control memory use.
+- `Decode` now selects the accelerated CPU pipeline by default. The
+  [detailed walkthrough](DETAILED_WALKTHROUGH.md#decode) covers installation,
+  compatibility, benchmark conditions and the previous settings.
+  - `decode_row_strip_height` defaults to `"auto"`. Compatible 2D translations
+    and local filters run in 256-row strips. Other preprocessing recipes
+    keep full planes, including depth registration and deconvolution.
+  - `decode_read_threads` defaults to 4. A sequential strip run reads ahead
+    from local DAX files, with at most one extra raw plane in flight.
+    Setting this to 0 disables read-ahead.
+  - `distance_metric` still defaults to `dot_product`. Untiled CPU tasks
+    default to `dot_product_backend` set to `sparse`, with a native kernel
+    for four on-bits per word and a blocked PyTorch fallback. Tasks requesting
+    a GPU, tiling or other metrics retain their previous matching path.
+  - `decode_chunk_size` defaults to 2,048 traces for `sparse` and 8,192 for
+    other backends. Explicit and saved chunk sizes are preserved.
+  - `spot_extraction_backend` defaults to `grouped`. It reuses the pixels
+    of each connected component for all measurements, including optional
+    per-bit traces. NumPy handles unsupported inputs.
+  - `barcode_write_backend` defaults to `batched` for Decode. It writes
+    numeric HDF5 tables in bounded batches. Row labels are preserved.
+    Select `pandas` to build an auxiliary search index on new tables.
 - `softmax_temperature`: Controls optional softmax top-1 probabilities for
   machine-learning and confidence-based workflows.
 - `crop_in_image_space` (default true): Cuts each FOV to its crop region before

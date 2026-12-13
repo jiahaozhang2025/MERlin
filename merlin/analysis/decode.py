@@ -17,6 +17,7 @@ from merlin.util import barcodedb
 from merlin.data.codebook import Codebook
 from merlin.util import barcodefilters
 from merlin.util import imagesample
+from merlin.util import stripdecode
 
 # Output channels of a decoded plane, in the order _process_independent_z_slice
 # returns them; unique_id only exists with write_unique_id_images.
@@ -434,16 +435,26 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             self.parameters['distance_metric'] = 'dot_product'
         if 'softmax_temperature' not in self.parameters:
             self.parameters['softmax_temperature'] = 0.15
-        if 'decode_chunk_size' not in self.parameters:
-            # 8192, not 65536. Measured on 4M pixels: at one intra-op thread 65536 costs 1965 ms and the
-            # 1024-8192 plateau costs 1765-1792; at eight it costs 279 against
-            # 235-243 for 8192-32768. The optimum MOVES with thread count --
-            # small when serial, large when parallel -- and 8192 is the value
-            # inside both plateaus. Results are bit-identical at every chunk
-            # size (verified 100.000000% agreement); this is purely cache
-            # behaviour. It also cuts the per-thread similarity buffer 8x,
-            # which matters when per_z_slice_num_threads planes run at once.
-            self.parameters['decode_chunk_size'] = 8192
+        # Persist the requested policy, not the capabilities of the machine
+        # generating the task. Workers decide which native kernels they can use.
+        cpuDot = (self.parameters['distance_metric'] == 'dot_product'
+                  and not self.parameters['use_gpu']
+                  and (self.parameters['tiling_factor'] or 0) <= 1)
+        backend = self.parameters.setdefault(
+            'dot_product_backend', 'sparse' if cpuDot else 'torch')
+        if backend not in ('torch', 'blocked', 'sparse'):
+            raise ValueError('dot_product_backend must be torch, blocked or sparse')
+        self.parameters.setdefault('decode_chunk_size', 2048 if backend == 'sparse' else 8192)
+        height = self.parameters.setdefault('decode_row_strip_height', 'auto')
+        if height != 'auto' and (type(height) is not int or height < 0
+                                 or height % decoding.DOT_PRODUCT_ROW_BLOCK):
+            raise ValueError('decode_row_strip_height must be auto, zero or a positive '
+                             f'multiple of {decoding.DOT_PRODUCT_ROW_BLOCK}')
+        readThreads = self.parameters.setdefault('decode_read_threads', 4)
+        if type(readThreads) is not int or readThreads < 0:
+            raise ValueError('decode_read_threads must be a nonnegative integer')
+        self.parameters.setdefault('spot_extraction_backend', 'grouped')
+        self.parameters.setdefault('barcode_write_backend', 'batched')
              
         # Threads for tile decoding, i.e. how many tiles of ONE z plane are
         # decoded at once. Only meaningful with tiling_factor set.
@@ -681,6 +692,23 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             self.parameters['preprocess_task'])
         return preprocessTask.get_codebook()
 
+    def _strip_height(self, preprocessTask, chromaticCorrector):
+        """Resolve automatic strips on the worker with the actual FOV recipe."""
+        p = self.parameters
+        height = p['decode_row_strip_height']
+        if height == 0:
+            return 0
+        cpuDot = (p['distance_metric'] == 'dot_product' and not p['use_gpu']
+                  and decoding.TORCH_AVAILABLE and (p['tiling_factor'] or 0) <= 1)
+        if height == 'auto':
+            if (cpuDot and p['dot_product_backend'] != 'torch'
+                    and stripdecode.supports_preprocess(preprocessTask, chromaticCorrector)):
+                return 256
+            return 0
+        if not cpuDot:
+            raise ValueError('Row-strip decoding requires PyTorch CPU dot-product decoding without tiling')
+        return height
+
     def _run_analysis(self, fragmentIndex):
         """This function decodes the barcodes in a fov and saves them to the
         barcode database.
@@ -763,14 +791,27 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                       'writing zIndex %d instead'
                       % (requestedZ, writeZIndexes[0]), flush=True)
 
+        stripHeight = self._strip_height(preprocessTask, chromaticCorrector)
+
         def decode_one_plane(zIndex, rawReader=None):
+            nonlocal stripHeight
             if zIndex in self.decoded_z_planes:
                 print(f'barcodes in zIndex {zIndex} detected. Skipping plane!')
                 return
 
-            outputImages = self._process_independent_z_slice(
-                fragmentIndex, zIndex, chromaticCorrector, scaleFactors,
-                backgrounds, preprocessTask, decoder, rawReader)
+            args = (fragmentIndex, zIndex, chromaticCorrector, scaleFactors,
+                    backgrounds, preprocessTask, decoder)
+            try:
+                outputImages = self._process_independent_z_slice(
+                    *args, rawReader, stripHeight)
+            except stripdecode.UnsupportedStripInput:
+                # An unsupported camera dtype or transform may first become
+                # apparent while building the plans, before any result is
+                # emitted. Never consume a partially advanced reader again.
+                if self.parameters['decode_row_strip_height'] != 'auto':
+                    raise
+                stripHeight = 0
+                outputImages = self._process_independent_z_slice(*args, None, 0)
 
             if self.parameters['write_decoded_images'] \
                     and (fragmentIndex in self.parameters['write_decoded_fovs']) \
@@ -788,10 +829,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
 
         perZThreads, tilingThreads, _ = self._thread_allocation()
         self._pin_torch_threads(perZThreads)
-        readThreads = self.parameters.get('decode_read_threads', 0)
-        if type(readThreads) is not int or readThreads < 0:
-            raise ValueError('decode_read_threads must be a nonnegative integer')
-        if readThreads and self.parameters.get('decode_row_strip_height', 0) and perZThreads == 1:
+        readThreads = self.parameters['decode_read_threads']
+        if readThreads and stripHeight and perZThreads == 1:
             from merlin.util import daxprefetch
             remaining = [z for z in decodeZIndexes if z not in self.decoded_z_planes]
             with daxprefetch.prefetch(preprocessTask, fragmentIndex, remaining,
@@ -976,22 +1015,13 @@ class Decode(BarcodeSavingParallelAnalysisTask):
 
     def _process_independent_z_slice(
             self, fov: int, zIndex: int, chromaticCorrector, scaleFactors,
-            backgrounds, preprocessTask, decoder, rawReader=None):
+            backgrounds, preprocessTask, decoder, rawReader=None, stripHeight=None):
 
         t0 = time.time()
-        stripHeight = self.parameters.get('decode_row_strip_height', 0)
-        if type(stripHeight) is not int or stripHeight < 0 or stripHeight % decoding.DOT_PRODUCT_ROW_BLOCK:
-            raise ValueError('decode_row_strip_height must be zero or a positive multiple of '
-                             f'{decoding.DOT_PRODUCT_ROW_BLOCK}')
+        if stripHeight is None:
+            stripHeight = self._strip_height(preprocessTask, chromaticCorrector)
         crop = self._crop_bounds(fov) if self.parameters['crop_in_image_space'] else None
-        if stripHeight:
-            from merlin.util import stripdecode
-
-            if (self.parameters['distance_metric'] != 'dot_product'
-                    or self.parameters['use_gpu'] or not decoding.TORCH_AVAILABLE
-                    or (self.parameters['tiling_factor'] or 0) > 1):
-                raise ValueError('Row-strip decoding requires PyTorch CPU dot-product decoding without tiling')
-        else:
+        if not stripHeight:
             imageSet = preprocessTask.get_processed_image_set(
                 fov, zIndex, chromaticCorrector)
             imageSet = imageSet.reshape(
@@ -1030,7 +1060,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                     outputLabels=outputLabels,
                     extractIntensityTraces=self.parameters[
                         'extract_intensity_traces'],
-                    extractionBackend=self.parameters.get('spot_extraction_backend', 'numpy'))
+                    extractionBackend=self.parameters['spot_extraction_backend'])
 
                 labels = None
                 if outputLabels:
@@ -1044,7 +1074,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                     
             onTileDone = process_tile
 
-        backend = self.parameters.get('dot_product_backend', 'torch')
+        backend = self.parameters['dot_product_backend']
         if stripHeight and backend != 'sparse':
             backend = 'blocked'
         decodeOptions = dict(
@@ -1265,7 +1295,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             effCropWidth, zIndex, globalTask, minimumArea, outputLabels,
             extractIntensityTraces=self.parameters['extract_intensity_traces'],
             crop_offset=cropOffset,
-            extractionBackend=self.parameters.get('spot_extraction_backend', 'numpy'))
+            extractionBackend=self.parameters['spot_extraction_backend'])
         
         if outputLabels:
             df, uid = barcodeOutput

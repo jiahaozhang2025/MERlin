@@ -70,6 +70,12 @@ python -m pip install -e ".[gui]"           # MERlin viewer
 `bash setup_merlin_env.sh <env path>` builds the `merlin` conda env (Python 3.12,
 cellpose 4) with the package versions MERlin was checked against.
 
+For the accelerated CPU decoder, install with a C compiler available and
+run `python -m pip install -e ".[model]"`. After updating an existing source
+checkout, rebuild the extensions with `python setup.py build_ext --inplace --force`.
+`Decode` selects compatible optimizations automatically. See the
+[decoder defaults and fallbacks](DETAILED_WALKTHROUGH.md#decode).
+
 ## Configuration and use
 
 MERlin reads its main paths from `~/.merlinenv`:

@@ -6,28 +6,68 @@ are self-explanatory and listed there only.
 
 ## Decode
 
+### What runs by default
+
+`Decode` selects the accelerated path on the worker that runs each field.
+The task stores `"auto"` for strip height so the machine that generates
+the analysis can have different hardware from the worker. Existing
+analysis parameters take precedence. No raw image conversion is needed.
+
+| Decode parameter | Default | When the default changes behavior |
+| --- | --- | --- |
+| `decode_row_strip_height` | `"auto"` | Use 256 rows for eligible CPU preprocessing. Otherwise use full planes. |
+| `decode_read_threads` | `4` | Read ahead for sequential strips with local DAX files. |
+| `dot_product_backend` | `"sparse"` for untiled CPU dot products | Other metrics, tiled tasks and GPU requests default to `"torch"`. |
+| `decode_chunk_size` | `2048` for sparse, `8192` otherwise | Limits the similarity matrix in the fallback and controls the single-trace rounding check. |
+| `spot_extraction_backend` | `"grouped"` | Reuse component membership for spot measurements when supported. |
+| `barcode_write_backend` | `"batched"` | Pack numeric HDF5 rows in bounded batches. |
+
+Install PyTorch and build the optional C extensions with
+`python -m pip install -e ".[model]"` from a checkout with a C compiler.
+Without PyTorch, the default CPU dot product uses full planes and NumPy.
+If an extension is missing, each stage can still use its own fallback.
+This selection leaves registration, deconvolution, filtering, thresholds,
+trace export and image export under the control of the analysis recipe.
+
+To reproduce the previous Decode defaults, set these values in the task's
+`parameters` object. When regenerating an existing analysis, match the
+chunk size saved in its `task.json`. Older tasks commonly stored 8192.
+
+```json
+{
+  "decode_row_strip_height": 0,
+  "decode_read_threads": 0,
+  "dot_product_backend": "torch",
+  "decode_chunk_size": 8192,
+  "spot_extraction_backend": "numpy",
+  "barcode_write_backend": "pandas"
+}
+```
+
+### Pixel matching
+
 **`distance_metric: dot_product`** (default). MERlin decodes a pixel by
 normalising its intensity trace to unit length and finding the nearest codeword.
 For unit vectors the Euclidean distance is `sqrt(2 - 2 cos θ)`, so the codeword
-with the largest dot product is exactly the nearest one. Decoding therefore
-becomes one matrix multiplication of pixels by codewords, run through torch or
-BLAS, instead of a scikit-learn nearest-neighbour search. The assignments and
-distances are the same as before; the computation is much faster and runs in
-parallel.
+with the largest dot product is the nearest one. A binary codebook with
+four on-bits permits a direct sum. The general calculation uses matrix
+multiplication through PyTorch or NumPy.
 
 **`decode_chunk_size`**. The dot product creates a pixels x codewords similarity
 matrix. Processing the pixels in chunks caps that matrix's size, so memory stays
-bounded on large images and many concurrent planes. The value affects speed and
-memory only, never the result.
+bounded on large images and many concurrent planes. A final chunk of one
+trace can change floating-point reduction order. Pin this setting when
+reproducing a reference run.
 
 **`dot_product_backend: blocked`** (optional). In a `Decode` task, this
 processes groups of image rows through scaling, normalization, and PyTorch
 dot-product matching. NumPy selects the winning codeword from each score row.
 For one-core jobs, start with `per_z_slice_num_threads: 1`,
-`torch_num_threads: 1`, and `decode_chunk_size: 2048`. The default backend
-is `torch`. Other distance metrics use their existing implementations.
+`torch_num_threads: 1`, and `decode_chunk_size: 2048`. Explicitly selecting
+`torch` with automatic strip height uses the previous full-plane decoder.
 
-**`dot_product_backend: sparse`** (optional). For binary codebooks with four
+**`dot_product_backend: sparse`** (untiled CPU dot-product default).
+For binary codebooks with four
 on-bits per word, each nonzero normalized weight is exactly 0.5. The decoder
 calibrates in float64, rounds each channel to float32 and accumulates the
 squared norm in bit order. It scores the four on-bits of every word in the
@@ -38,9 +78,7 @@ similarity matrix. A scratch buffer holds at most 8,192 traces.
 The native path requires a Linux x86-64 build with GCC 8 or later, AVX-512F
 at runtime, PyTorch, 4 to 64 channels, contiguous float32 images, and
 contiguous float64 calibration arrays. Use it on already filtered data
-(`lowPassSigma=0` inside `decode_pixels`). For example, set
-`decode_row_strip_height: 256` and `dot_product_backend: sparse` in the
-Decode task. The usual strip default is `blocked`. The sparse option falls
+(`lowPassSigma=0` inside `decode_pixels`). The sparse option falls
 back to blocked PyTorch for unsupported codebooks, CPUs and layouts. It
 also uses that fallback when a blocked chunk would contain a single active
 trace, because matrix-vector reduction can round differently. Keep
@@ -48,7 +86,9 @@ trace, because matrix-vector reduction can round differently. Keep
 path scores masked pixels before excluding them, so highly restrictive
 masks can favor blocked decoding.
 
-**`spot_extraction_backend: grouped`** (optional). This setting applies to
+### Spot extraction and I/O
+
+**`spot_extraction_backend: grouped`** (default). This setting applies to
 spot extraction in the Decode task, independently of the pixel decoder.
 The usual scikit-image connected-component labels determine which pixels
 belong to each spot. A native CPU extension counts the pixels in each label,
@@ -63,14 +103,14 @@ code applies crop offsets, global alignment and output column ordering.
 The grouping step takes place after strip assembly, so spots can span
 multiple strips.
 
-The default is `numpy`. The grouped option falls back to it when the
+The grouped option falls back to `numpy` when the
 extension is unavailable or arrays are incompatible. For the native path
 use a 2D contiguous int32 decoded image, contiguous float32 measurement
 arrays and a positive integer minimum area. The extension builds alongside
 the strip extensions and does not require AVX-512. The setting leaves
 `extract_intensity_traces` unchanged.
 
-**`decode_read_threads: 4`** (optional, default `0`). For sequential
+**`decode_read_threads: 4`** (default). For sequential
 row-strip decoding of local DAX files, including mounted filesystems, this
 lets up to four I/O workers load frames while the current plane is processed.
 Use `per_z_slice_num_threads: 1`. Multiple z workers, full-plane processing,
@@ -92,7 +132,7 @@ The retrieval timer includes waiting for the next image and spatial
 preprocessing. Background reads overlap with other stages, so adding their
 individual durations to the wall time would double count that work.
 
-**`barcode_write_backend: batched`** (optional, default `pandas`). For
+**`barcode_write_backend: batched`** (Decode default). For
 large numeric barcode tables, this option uses pandas to create or check
 the HDF5 schema with the first 4,096 rows. It packs the remaining rows in
 batches of 8,192 using the column order and types in the actual table.
@@ -104,18 +144,23 @@ only the remaining rows.
 Row labels, including repeated labels across planes, are stored as usual.
 The batched path skips creating the auxiliary PyTables search index for
 new tables. MERlin reads entire tables or selected columns without this
-index. Keep the default if downstream tools frequently query specific
+index. Select `pandas` if downstream tools frequently query specific
 labels with predicates such as `where="index == 200000"`. Those queries
 can scan the whole table without an index. Existing indexed tables retain
 their index when the batched writer appends rows.
 
-**`decode_row_strip_height: 256`** (optional). After chromatic correction,
+### Spatial preprocessing
+
+**`decode_row_strip_height: "auto"`** (default). After chromatic correction,
 Decode applies round translation and local filters one row strip at a time,
 then feeds each strip to the selected CPU dot-product decoder. Strip boundaries
 include the neighboring rows needed by the spatial filters. Spot extraction
 uses the assembled plane, including spots that cross strip boundaries. Use a
 multiple of 32 to align strips with decoder row blocks. Zero selects full-plane
-processing. This mode needs the native extension built by MERlin's installation
+processing. An explicit positive height requires a supported recipe and
+reports an error if the requirements are unmet. Automatic selection uses
+full planes for incompatible recipes, transforms or camera data. Strips
+need the native extension built by MERlin's installation
 and a `DeconvolutionPreprocess` task using 2D `FiducialCorrelationWarp`, with
 FFT filtering, global threshold subtraction, deconvolution, boundary smoothing,
 and hot-pixel correction disabled. For a one-core job set
@@ -155,6 +200,19 @@ OpenCV guards the rounding order for this filter. Other settings retain
 the existing filter sequence. Decode reuses the band allocation after
 copying each strip's results into the plane. These optimizations require
 no new analysis parameters.
+
+### Verification on complete fields
+
+Four fields of 3,200 × 3,200 pixels, each with 22 readouts and seven z
+planes, ran on one CPU core with a 4 GiB allocation per field. With the
+six performance parameters omitted, Decode chose 256-row strips, four
+read workers, sparse matching, grouped extraction and batched writing.
+All 29,451,344 saved rows matched the explicitly configured accelerated
+run at `0ee48f3`, including row order, index, data types and numeric bytes.
+Two fields included per-bit traces. The comparison covered DAX loading
+through HDF5 output with decoded-image export disabled.
+
+### Other decoding options
 
 **`softmax`, `softmax_dot_product`, `softmax_temperature`**. Besides the best
 codeword, these modes compute a softmax over the dot products, which gives each

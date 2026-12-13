@@ -35,6 +35,7 @@ import math
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -46,6 +47,7 @@ from merlin.analysis import depth
 from merlin.core import analysistask
 from merlin.core import dataset
 from merlin.util import decoding
+from merlin.util import stripdecode
 
 H, W = 72, 104
 READOUTS = ['R%d' % c for c in range(8)]
@@ -606,6 +608,81 @@ def full_decode(ds, name, library, imageSpace, **extra):
     task = decode.Decode(ds, parameters, name)
     task.save()
     return task
+
+
+class DecodeDefaultTests(unittest.TestCase):
+
+    def test_cpu_defaults_survive_task_round_trip(self):
+        with tempfile.TemporaryDirectory() as root:
+            ds = make_dataset(root)
+            full_decode(ds, 'NewDecode', 'A', True)
+            task = ds.load_analysis_task('NewDecode')
+            expected = dict(dot_product_backend='sparse', decode_chunk_size=2048,
+                            decode_row_strip_height='auto', decode_read_threads=4,
+                            spot_extraction_backend='grouped', barcode_write_backend='batched')
+            for key, value in expected.items():
+                self.assertEqual(task.parameters[key], value, key)
+            with patch.object(decoding, 'TORCH_AVAILABLE', True), \
+                    patch.object(stripdecode, 'supports_preprocess', return_value=True):
+                self.assertEqual(task._strip_height(None, None), 256)
+
+    def test_automatic_selection_keeps_specialized_paths(self):
+        with patch.object(decoding, 'TORCH_AVAILABLE', True), \
+                patch.object(stripdecode, 'supports_preprocess', return_value=True):
+            for options in (dict(use_gpu=True), dict(tilingFactor=2),
+                            dict(distance_metric='softmax'), dict(dot_product_backend='torch')):
+                with self.subTest(options=options):
+                    task = light_decode('A', True, **options)
+                    self.assertEqual(task.parameters['dot_product_backend'], 'torch')
+                    self.assertEqual(task.parameters['decode_chunk_size'], 8192)
+                    self.assertEqual(task._strip_height(None, None), 0)
+        task = light_decode('A', True)
+        with patch.object(decoding, 'TORCH_AVAILABLE', False):
+            self.assertEqual(task._strip_height(None, None), 0)
+        with patch.object(decoding, 'TORCH_AVAILABLE', True):
+            with patch.object(stripdecode, '_strip_warp', None):
+                self.assertEqual(task._strip_height(None, None), 0)
+            with patch.object(stripdecode, '_strip_warp', object()):
+                self.assertEqual(task._strip_height(_LightPreprocess('A'), None), 0)
+
+    def test_explicit_choices_and_validation(self):
+        options = dict(decode_row_strip_height=0, decode_read_threads=0,
+                       decode_chunk_size=1024, dot_product_backend='blocked',
+                       spot_extraction_backend='numpy', barcode_write_backend='pandas')
+        task = light_decode('A', True, **options)
+        self.assertEqual(task._strip_height(None, None), 0)
+        for key, value in options.items():
+            self.assertEqual(task.parameters[key], value)
+        for height in (-32, 30, False, '256'):
+            with self.assertRaisesRegex(ValueError, 'decode_row_strip_height'):
+                light_decode('A', True, decode_row_strip_height=height)
+        with self.assertRaisesRegex(ValueError, 'decode_read_threads'):
+            light_decode('A', True, decode_read_threads=-1)
+        with self.assertRaisesRegex(ValueError, 'dot_product_backend'):
+            light_decode('A', True, dot_product_backend='invalid')
+        task = light_decode('A', True, use_gpu=True, decode_row_strip_height=256)
+        with self.assertRaisesRegex(ValueError, 'CPU'):
+            task._strip_height(None, None)
+
+    def test_unsupported_frame_retries_once_and_preserves_both_planes(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            ds = make_dataset(root)
+            task = full_decode(ds, 'DecodeA', 'A', True)
+            with patch.object(task, '_strip_height', return_value=256), \
+                    patch('merlin.util.daxprefetch.prefetch') as prefetch, \
+                    patch.object(stripdecode, 'decode_plane',
+                                 side_effect=stripdecode.UnsupportedStripInput('dtype')) as attempt:
+                task.run(0)
+            self.assertEqual(prefetch.call_args.args[2:], ([0, 1], 4))
+            attempt.assert_called_once()
+            reference = full_decode(ds, 'Reference', 'A', True, decode_row_strip_height=0,
+                                    dot_product_backend='torch', spot_extraction_backend='numpy',
+                                    barcode_write_backend='pandas', decode_chunk_size=8192)
+            reference.run(0)
+            actual = task.get_barcode_database().get_barcodes(0)
+            self.assertEqual(set(actual.z), {0, 1})
+            pd.testing.assert_frame_equal(actual, reference.get_barcode_database().get_barcodes(0),
+                                          check_exact=True)
 
 
 class RecordAndDedupTests(unittest.TestCase):
