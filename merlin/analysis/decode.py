@@ -763,14 +763,14 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                       'writing zIndex %d instead'
                       % (requestedZ, writeZIndexes[0]), flush=True)
 
-        def decode_one_plane(zIndex):
+        def decode_one_plane(zIndex, rawReader=None):
             if zIndex in self.decoded_z_planes:
                 print(f'barcodes in zIndex {zIndex} detected. Skipping plane!')
                 return
 
             outputImages = self._process_independent_z_slice(
                 fragmentIndex, zIndex, chromaticCorrector, scaleFactors,
-                backgrounds, preprocessTask, decoder)
+                backgrounds, preprocessTask, decoder, rawReader)
 
             if self.parameters['write_decoded_images'] \
                     and (fragmentIndex in self.parameters['write_decoded_fovs']) \
@@ -788,7 +788,17 @@ class Decode(BarcodeSavingParallelAnalysisTask):
 
         perZThreads, tilingThreads, _ = self._thread_allocation()
         self._pin_torch_threads(perZThreads)
-        if perZThreads > 1 and len(decodeZIndexes) > 1:
+        readThreads = self.parameters.get('decode_read_threads', 0)
+        if type(readThreads) is not int or readThreads < 0:
+            raise ValueError('decode_read_threads must be a nonnegative integer')
+        if readThreads and self.parameters.get('decode_row_strip_height', 0) and perZThreads == 1:
+            from merlin.util import daxprefetch
+            remaining = [z for z in decodeZIndexes if z not in self.decoded_z_planes]
+            with daxprefetch.prefetch(preprocessTask, fragmentIndex, remaining,
+                                      readThreads) as reader:
+                for zIndex in decodeZIndexes:
+                    decode_one_plane(zIndex, reader)
+        elif perZThreads > 1 and len(decodeZIndexes) > 1:
             print('decoding %d z planes over %d threads (%d tile threads each)'
                   % (len(decodeZIndexes), perZThreads, tilingThreads),
                   flush=True)
@@ -966,7 +976,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
 
     def _process_independent_z_slice(
             self, fov: int, zIndex: int, chromaticCorrector, scaleFactors,
-            backgrounds, preprocessTask, decoder):
+            backgrounds, preprocessTask, decoder, rawReader=None):
 
         t0 = time.time()
         stripHeight = self.parameters.get('decode_row_strip_height', 0)
@@ -1065,7 +1075,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                 return decoded
 
             (di, pm, npt, d), preprocessingSeconds = stripdecode.decode_plane(
-                preprocessTask, fov, zIndex, chromaticCorrector, crop, stripHeight, decode_band)
+                preprocessTask, fov, zIndex, chromaticCorrector, crop, stripHeight,
+                decode_band, raw_reader=rawReader)
             decoder.last_decode_timings = decodeTimings
             # The stages are interleaved. Keep the existing timing buckets
             # by adding up preprocessing intervals across all the strips.

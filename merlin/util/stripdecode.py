@@ -203,7 +203,7 @@ def _filter_strip(task, image, *, region=None, out=None):
     return image
 
 
-def decode_plane(task, fov, z, correction, crop, height, decode_band):
+def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader=None):
     """Decode through row bands and return whole-plane arrays and preprocessing time.
 
     The callback takes the band stack and its slice in output coordinates.
@@ -214,9 +214,11 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band):
     z_position = dataset.z_index_to_position(z)
     org = dataset.get_data_organization()
     channels = [org.get_data_channel_for_bit(bit) for bit in task.get_codebook().get_bit_names()]
+    if raw_reader is None:
+        raw_reader = dataset.get_raw_image
     plans = []
     for channel in channels:
-        raw = dataset.get_raw_image(channel, fov, z_position)
+        raw = raw_reader(channel, fov, z_position)
         color = org.get_data_channel_color(channel)
         corrected, extrema = _chromatic_frame(raw, color, correction)
         plans.append(_Translation(corrected, task.warpTask.get_transformation(fov, channel), extrema))

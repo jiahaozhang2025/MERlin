@@ -70,6 +70,28 @@ arrays and a positive integer minimum area. The extension builds alongside
 the strip extensions and does not require AVX-512. The setting leaves
 `extract_intensity_traces` unchanged.
 
+**`decode_read_threads: 4`** (optional, default `0`). For sequential
+row-strip decoding of local DAX files, including mounted filesystems, this
+lets up to four I/O workers load frames while the current plane is processed.
+Use `per_z_slice_num_threads: 1`. Multiple z workers, full-plane processing,
+remote data portals, non-DAX inputs and repeated channel IDs retain the
+usual synchronous reads. Zero disables read-ahead.
+
+Each DAX file has one reader per FOV. It reads just the selected frame
+numbers in ascending file order and returns the camera-oriented images in
+codebook order. When the last channel from a file has been consumed, that
+file starts on the next requested, unfinished plane. A read error is
+propagated to the consumer. The task joins the I/O workers and closes its
+readers even after an error.
+
+Queued frames occupy at most one additional raw plane, about 430 MiB for
+22 channels of 3200 by 3200 uint16 pixels. Allow additional memory for the
+worker threads and allocator. The largest benefit is on storage with
+significant read latency. Repeated reads from cache may save little time.
+The retrieval timer includes waiting for the next image and spatial
+preprocessing. Background reads overlap with other stages, so adding their
+individual durations to the wall time would double count that work.
+
 **`decode_row_strip_height: 256`** (optional). After chromatic correction,
 Decode applies round translation and local filters one row strip at a time,
 then feeds each strip to the selected CPU dot-product decoder. Strip boundaries

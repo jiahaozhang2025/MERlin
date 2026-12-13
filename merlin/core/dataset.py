@@ -999,16 +999,17 @@ class ImageDataSet(DataSet):
         with imagereader.infer_reader(
                 self.rawDataPortal.open_file(imagePath)) as reader:
             imageIn = reader.load_frame(int(frameIndex))
-            if transform:
-                if self.transpose:
-                    imageIn = np.transpose(imageIn)
-                if self.flipHorizontal:
-                    imageIn = np.flip(imageIn, axis=1)
-                if self.flipVertical:
-                    imageIn = np.flip(imageIn, axis=0)
-                return imageIn
-            else: # don't apply camera transformation to some images
-                return imageIn
+            return self._orient_image(imageIn) if transform else imageIn
+
+    def _orient_image(self, image):
+        """Apply the microscope orientation to a raw camera frame."""
+        if self.transpose:
+            image = np.transpose(image)
+        if self.flipHorizontal:
+            image = np.flip(image, axis=1)
+        if self.flipVertical:
+            image = np.flip(image, axis=0)
+        return image
 
     def image_stack_size(self, imagePath):
         """
