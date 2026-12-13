@@ -48,6 +48,28 @@ trace, because matrix-vector reduction can round differently. Keep
 path scores masked pixels before excluding them, so highly restrictive
 masks can favor blocked decoding.
 
+**`spot_extraction_backend: grouped`** (optional). This setting applies to
+spot extraction in the Decode task, independently of the pixel decoder.
+The usual scikit-image connected-component labels determine which pixels
+belong to each spot. A native CPU extension counts the pixels in each label,
+skips labels smaller than `minimum_area`, and stores the remaining pixel
+indices in groups. Within each group, pixels stay in row-major order.
+The original component IDs and gaps between IDs are preserved.
+
+The extractor reuses those indices for intensity, distance, centroid and
+optional per-bit intensity measurements. Each mean uses float64 summation
+in the original pixel order before conversion to float32. The same Python
+code applies crop offsets, global alignment and output column ordering.
+The grouping step takes place after strip assembly, so spots can span
+multiple strips.
+
+The default is `numpy`. The grouped option falls back to it when the
+extension is unavailable or arrays are incompatible. For the native path
+use a 2D contiguous int32 decoded image, contiguous float32 measurement
+arrays and a positive integer minimum area. The extension builds alongside
+the strip extensions and does not require AVX-512. The setting leaves
+`extract_intensity_traces` unchanged.
+
 **`decode_row_strip_height: 256`** (optional). After chromatic correction,
 Decode applies round translation and local filters one row strip at a time,
 then feeds each strip to the selected CPU dot-product decoder. Strip boundaries

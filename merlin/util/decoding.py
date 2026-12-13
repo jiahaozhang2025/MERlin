@@ -14,6 +14,11 @@ from merlin.util import binary
 from merlin.data import codebook as mcodebook
 
 try:
+    from merlin.util import _spot_groups
+except ImportError:
+    _spot_groups = None
+
+try:
     from merlin.util import _sparse_decode
 except ImportError:
     _sparse_decode = None
@@ -109,6 +114,31 @@ Back to Decoder class
 """
 
 DOT_PRODUCT_ROW_BLOCK = 32
+
+
+def _grouped_spot_statistics(labels, decoded, magnitudes, distances, traces, minimumArea):
+    """Compute spot columns in label order, or use the NumPy implementation."""
+    if (_spot_groups is None or decoded.ndim != 2 or not 0 < decoded.size < 2**31 - 1
+            or not isinstance(minimumArea, (int, np.integer))
+            or not 1 <= minimumArea < 2**31):
+        return None
+    for image, dtype in ((decoded, np.int32), (magnitudes, np.float32),
+                         (distances, np.float32), (traces, np.float32)):
+        if image is None:
+            continue
+        if (image.dtype != dtype or image.shape[-2:] != decoded.shape
+                or not image.flags.c_contiguous or not image.flags.aligned):
+            return None
+    if (magnitudes.ndim != 2 or distances.ndim != 2
+            or (traces is not None and traces.ndim != 3)):
+        return None
+    keys, xy, stats = _spot_groups.aggregate(
+        np.ascontiguousarray(labels, dtype=np.int64), decoded, magnitudes,
+        distances, traces, int(minimumArea))
+    channels = 0 if traces is None else len(traces)
+    return (np.frombuffer(keys, np.int32).reshape(3, -1),
+            np.frombuffer(xy, np.float64).reshape(2, -1),
+            np.frombuffer(stats, np.float32).reshape(4 + channels, -1))
 
 
 class PixelBasedDecoder(object):
@@ -681,7 +711,8 @@ class PixelBasedDecoder(object):
             pixelMagnitudes: np.ndarray, pixelTraces: np.ndarray,
             distances: np.ndarray, fov: int, cropWidth: int, zIndex: int = None,
             globalAligner=None, minimumArea: int = 1, outputLabels: bool = False,
-            extractIntensityTraces: bool = False, crop_offset=(0, 0)
+            extractIntensityTraces: bool = False, crop_offset=(0, 0),
+            extractionBackend: str = 'numpy'
     ) -> pandas.DataFrame:
         """Extract the barcode information from the decoded image for barcodes
         that were decoded to the specified barcode index.
@@ -706,6 +737,9 @@ class PixelBasedDecoder(object):
             minimumArea: the minimum area of barcodes to identify. Barcodes
                 less than the specified minimum area are ignored.
             outputLabels: output barcode labels and filtered labels
+            extractionBackend: 'grouped' reuses grouped pixel indices for all
+                statistics when the native extension supports the inputs.
+                'numpy' is the default and fallback.
             crop_offset: (x, y) = (colStart, rowStart), the full-frame
                 position of the image's pixel (0, 0) when the image was
                 cropped before decoding. It is added to x and y (after the
@@ -726,23 +760,40 @@ class PixelBasedDecoder(object):
         # Label connected decoded regions. We keep label ids stable so the
         # optional label image output remains compatible with downstream code.
         labels = measure.label(decodedImage + 1)
-        labelAreas = np.bincount(labels.ravel())
-        if len(labelAreas) <= 1:
-            filteredLabels = labels
-            validLabels = np.array([], dtype=np.int32)
-            validAreas = np.array([], dtype=np.int32)
+        if extractionBackend not in ('numpy', 'grouped'):
+            raise ValueError("extractionBackend must be numpy or grouped")
+        grouped = None
+        if extractionBackend == 'grouped':
+            grouped = _grouped_spot_statistics(
+                labels, decodedImage, pixelMagnitudes, distances,
+                pixelTraces if extractIntensityTraces else None, minimumArea)
+
+        if grouped is not None:
+            (validLabels, validAreas, barcodeIds), (xLocal, yLocal), stats = grouped
+            meanMagnitude, maxMagnitude, meanDistance, minDistance = stats[:4]
+            if outputLabels:
+                filteredLabels = labels
+                if minimumArea > 1:
+                    counts = np.bincount(labels.ravel())
+                    filteredLabels[counts[labels] < minimumArea] = 0
         else:
-            keepMask = labelAreas >= minimumArea
-            keepMask[0] = False
-            filteredLabels = labels.copy()
-            filteredLabels[~keepMask[labels]] = 0
-            validLabels = np.flatnonzero(keepMask).astype(np.int32, copy=False)
-            validAreas = labelAreas[validLabels].astype(np.int32, copy=False)
+            labelAreas = np.bincount(labels.ravel())
+            if len(labelAreas) <= 1:
+                filteredLabels = labels
+                validLabels = np.array([], dtype=np.int32)
+                validAreas = np.array([], dtype=np.int32)
+            else:
+                keepMask = labelAreas >= minimumArea
+                keepMask[0] = False
+                filteredLabels = labels.copy()
+                filteredLabels[~keepMask[labels]] = 0
+                validLabels = np.flatnonzero(keepMask).astype(np.int32, copy=False)
+                validAreas = labelAreas[validLabels].astype(np.int32, copy=False)
 
-        flatLabels = filteredLabels.ravel()
-        positiveMask = flatLabels > 0
+            flatLabels = filteredLabels.ravel()
+            positiveMask = flatLabels > 0
 
-        if np.any(positiveMask):
+        if grouped is None and len(validLabels):
             labelIds = flatLabels[positiveMask].astype(np.int32, copy=False)
             flatIndexes = np.flatnonzero(positiveMask)
             imageWidth = decodedImage.shape[1]
@@ -776,13 +827,18 @@ class PixelBasedDecoder(object):
             uniqueLabels, firstIndexes = np.unique(labelIds, return_index=True)
             barcodeIds = np.zeros(maxLabel + 1, dtype=np.int32)
             barcodeIds[uniqueLabels] = decodedValues[firstIndexes]
-
-            # The crop filter works on the image's own frame; crop_offset
-            # then moves x, y to the full frame (added in float64, so a
-            # cropped image gives the same float32 x, y as the full one).
-            offX, offY = crop_offset
+            barcodeIds = barcodeIds[validLabels]
             xLocal = sumCols[validLabels] / validAreasFloat
             yLocal = sumRows[validLabels] / validAreasFloat
+            meanMagnitude = (sumMagnitudes[validLabels] / validAreasFloat).astype(np.float32)
+            maxMagnitude = maxMagnitudes[validLabels]
+            meanDistance = (sumDistances[validLabels] / validAreasFloat).astype(np.float32)
+            minDistance = minDistances[validLabels]
+
+        if len(validLabels):
+            # The crop filter works on the image's own frame. Apply the
+            # full-frame offset in float64 before rounding to float32.
+            offX, offY = crop_offset
             insideCrop = crop_filter_mask(
                 xLocal.astype(np.float32), yLocal.astype(np.float32),
                 decodedImage.shape, cropWidth)
@@ -792,16 +848,12 @@ class PixelBasedDecoder(object):
 
             data = {
                 'unique_id': validLabels.astype(np.int32, copy=False),
-                'barcode_id': barcodeIds[validLabels].astype(np.int32, copy=False),
+                'barcode_id': barcodeIds,
                 'area': validAreas.astype(np.int16, copy=False),
-                'mean_intensity': (
-                    sumMagnitudes[validLabels] / validAreasFloat).astype(np.float32),
-                'max_intensity': maxMagnitudes[validLabels].astype(
-                    np.float32, copy=False),
-                'mean_distance': (
-                    sumDistances[validLabels] / validAreasFloat).astype(np.float32),
-                'min_distance': minDistances[validLabels].astype(
-                    np.float32, copy=False),
+                'mean_intensity': meanMagnitude,
+                'max_intensity': maxMagnitude,
+                'mean_distance': meanDistance,
+                'min_distance': minDistance,
                 'x': x,
                 'y': y,
                 'z': z,
@@ -830,14 +882,18 @@ class PixelBasedDecoder(object):
                     raise ValueError(
                         'pixelTraces are required when '
                         'extractIntensityTraces=True')
-                for i in range(pixelTraces.shape[0]):
-                    traceValues = pixelTraces[i].ravel()[positiveMask].astype(
-                        np.float32, copy=False)
-                    traceSums = np.bincount(
-                        labelIds, weights=traceValues, minlength=maxLabel + 1)
-                    data[f'intensity_{i}'] = (
-                        traceSums[validLabels] / validAreasFloat).astype(
-                            np.float32)
+                if grouped is not None:
+                    for i, values in enumerate(stats[4:]):
+                        data[f'intensity_{i}'] = values
+                else:
+                    for i in range(pixelTraces.shape[0]):
+                        traceValues = pixelTraces[i].ravel()[positiveMask].astype(
+                            np.float32, copy=False)
+                        traceSums = np.bincount(
+                            labelIds, weights=traceValues, minlength=maxLabel + 1)
+                        data[f'intensity_{i}'] = (
+                            traceSums[validLabels] / validAreasFloat).astype(
+                                np.float32)
         else:
             insideCrop = np.zeros(0, dtype=bool)
             data = {

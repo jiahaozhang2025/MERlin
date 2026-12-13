@@ -1019,7 +1019,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                     globalAligner=None, minimumArea=minimumArea,
                     outputLabels=outputLabels,
                     extractIntensityTraces=self.parameters[
-                        'extract_intensity_traces'])
+                        'extract_intensity_traces'],
+                    extractionBackend=self.parameters.get('spot_extraction_backend', 'numpy'))
 
                 labels = None
                 if outputLabels:
@@ -1252,7 +1253,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             decodedImage, pixelMagnitudes, pixelTraces, distances, fov,
             effCropWidth, zIndex, globalTask, minimumArea, outputLabels,
             extractIntensityTraces=self.parameters['extract_intensity_traces'],
-            crop_offset=cropOffset)
+            crop_offset=cropOffset,
+            extractionBackend=self.parameters.get('spot_extraction_backend', 'numpy'))
         
         if outputLabels:
             df, uid = barcodeOutput
