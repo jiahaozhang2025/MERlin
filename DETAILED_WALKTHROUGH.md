@@ -27,9 +27,30 @@ For one-core jobs, start with `per_z_slice_num_threads: 1`,
 `torch_num_threads: 1`, and `decode_chunk_size: 2048`. The default backend
 is `torch`. Other distance metrics use their existing implementations.
 
+**`dot_product_backend: sparse`** (optional). For binary codebooks with four
+on-bits per word, each nonzero normalized weight is exactly 0.5. The decoder
+calibrates in float64, rounds each channel to float32 and accumulates the
+squared norm in bit order. It scores the four on-bits of every word in the
+same order, keeping the first winner on ties. Only the best score per pixel
+is converted to a distance with PyTorch. This avoids building the full
+similarity matrix. A scratch buffer holds at most 8,192 traces.
+
+The native path requires a Linux x86-64 build with GCC 8 or later, AVX-512F
+at runtime, PyTorch, 4 to 64 channels, contiguous float32 images, and
+contiguous float64 calibration arrays. Use it on already filtered data
+(`lowPassSigma=0` inside `decode_pixels`). For example, set
+`decode_row_strip_height: 256` and `dot_product_backend: sparse` in the
+Decode task. The usual strip default is `blocked`. The sparse option falls
+back to blocked PyTorch for unsupported codebooks, CPUs and layouts. It
+also uses that fallback when a blocked chunk would contain a single active
+trace, because matrix-vector reduction can round differently. Keep
+`decode_chunk_size` at the value used for the reference run. The sparse
+path scores masked pixels before excluding them, so highly restrictive
+masks can favor blocked decoding.
+
 **`decode_row_strip_height: 256`** (optional). After chromatic correction,
 Decode applies round translation and local filters one row strip at a time,
-then feeds each strip to the CPU PyTorch dot-product decoder. Strip boundaries
+then feeds each strip to the selected CPU dot-product decoder. Strip boundaries
 include the neighboring rows needed by the spatial filters. Spot extraction
 uses the assembled plane, including spots that cross strip boundaries. Use a
 multiple of 32 to align strips with decoder row blocks. Zero selects full-plane

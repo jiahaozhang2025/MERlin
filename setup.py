@@ -3,9 +3,11 @@ import os
 from setuptools import Extension, setup
 
 
-# Preserve the interpolation arithmetic used by scikit-image.
+# Preserve interpolation and squared-norm rounding across builds.
 float_flags = ["/fp:strict"] if os.name == "nt" else ["-O3", "-ffp-contract=off"]
 setup(ext_modules=[
     Extension("merlin.util._strip_warp", ["merlin/util/_strip_warp.c"],
+              extra_compile_args=float_flags, optional=True),
+    Extension("merlin.util._sparse_decode", ["merlin/util/_sparse_decode.c"],
               extra_compile_args=float_flags, optional=True),
 ])

@@ -1033,6 +1033,9 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                     
             onTileDone = process_tile
 
+        backend = self.parameters.get('dot_product_backend', 'torch')
+        if stripHeight and backend != 'sparse':
+            backend = 'blocked'
         decodeOptions = dict(
             lowPassSigma=0,
             tilingOverlap=self.parameters['tiling_overlap'],
@@ -1041,7 +1044,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             distanceMetric=self.parameters['distance_metric'],
             softmaxTemperature=self.parameters['softmax_temperature'],
             decodeChunkSize=self.parameters['decode_chunk_size'],
-            dotProductBackend='blocked' if stripHeight else self.parameters.get('dot_product_backend', 'torch'),
+            dotProductBackend=backend,
             nnAlgorithm=self.parameters.get('nn_algorithm', 'brute'),
             tilingNumThreads = self._thread_allocation()[1],
             neighborNumJobs = self._thread_allocation()[2],

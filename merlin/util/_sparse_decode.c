@@ -1,0 +1,188 @@
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+/* This optional module never enables AVX-512 for the Python entry points.
+   Other builds and older CPUs use the existing blocked PyTorch decoder. */
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && \
+        __GNUC__ >= 8 && !defined(__clang__)
+#include <immintrin.h>
+#define WIDE __attribute__((target("avx512f")))
+#define MAX_BITS 64
+#define LANES 64
+
+/* Keep NumPy's float64 calibration, then round to float32 before squaring.
+   Accumulate along the slow (bit) axis in order, without FMA contraction. */
+static WIDE void normalize(const float *image, size_t stride,
+                           const double *scale, const double *bg,
+                           float *traces, float *norms, size_t bits, size_t n) {
+    for (size_t pos = 0; pos < n; pos += 256) {
+        size_t count = n - pos < 256 ? n - pos : 256;
+        float *mag = norms + pos;
+        memset(mag, 0, count * sizeof(float));
+        for (size_t b = 0; b < bits; b++) {
+            const float *src = image + b * stride + pos;
+            float *dst = traces + b * n + pos;
+            const double s = scale[b], offset = bg[b];
+            for (size_t i = 0; i < count; i++) {
+                float x = (float)(((double)src[i] - offset) / s);
+                dst[i] = x;
+                mag[i] += x * x;
+            }
+        }
+        for (size_t i = 0; i < count; i++)
+            mag[i] = mag[i] == 0.0f ? 1.0f : sqrtf(mag[i]);
+        for (size_t b = 0; b < bits; b++) {
+            float *dst = traces + b * n + pos;
+            for (size_t i = 0; i < count; i++)
+                dst[i] /= mag[i];
+        }
+    }
+}
+
+/* Cache the four-bit codebook's common coefficient once per input value.
+   Iterate over codewords with the top score and index in registers. Strict
+   comparison gives the first codeword on ties, including identical rows. */
+static WIDE void match(const float *traces, const int32_t *plan, int codes,
+                       size_t bits, size_t n, int32_t *ids, float *scores) {
+    __m512 values[MAX_BITS][LANES / 16];
+    for (size_t pos = 0; pos < n; pos += LANES) {
+        __mmask16 valid[LANES / 16];
+        __m512 best[LANES / 16];
+        __m512i winner[LANES / 16];
+        for (int k = 0; k < LANES / 16; k++) {
+            size_t start = pos + 16 * k;
+            valid[k] = start >= n ? 0 : n - start >= 16 ? 0xffff : (1u << (n - start)) - 1;
+            best[k] = _mm512_set1_ps(-INFINITY);
+            winner[k] = _mm512_setzero_si512();
+        }
+        for (size_t b = 0; b < bits; b++) {
+            const float *p = traces + b * n + pos;
+            for (int k = 0; k < LANES / 16; k++) {
+                __m512 x = valid[k] ? _mm512_maskz_loadu_ps(valid[k], p + 16 * k)
+                                    : _mm512_setzero_ps();
+                values[b][k] = _mm512_mul_ps(_mm512_set1_ps(0.5f), x);
+            }
+        }
+        for (int c = 0; c < codes; c++) {
+            const int32_t *row = plan + 4 * (size_t)c;
+            __m512i index = _mm512_set1_epi32(c);
+            #pragma GCC unroll 4
+            for (int k = 0; k < LANES / 16; k++) {
+                __m512 s = _mm512_add_ps(values[row[0]][k], values[row[1]][k]);
+                s = _mm512_add_ps(s, values[row[2]][k]);
+                s = _mm512_add_ps(s, values[row[3]][k]);
+                __mmask16 better = _mm512_cmp_ps_mask(s, best[k], _CMP_GT_OQ);
+                winner[k] = _mm512_mask_mov_epi32(winner[k], better, index);
+                best[k] = _mm512_max_ps(best[k], s);
+            }
+        }
+        for (int k = 0; k < LANES / 16 && valid[k]; k++) {
+            _mm512_mask_storeu_epi32(ids + pos + 16 * k, valid[k], winner[k]);
+            _mm512_mask_storeu_ps(scores + pos + 16 * k, valid[k], best[k]);
+        }
+    }
+}
+
+static int buffer(PyObject *obj, Py_buffer *v, const char *format, int ndim, int write) {
+    int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | (write ? PyBUF_WRITABLE : 0);
+    if (PyObject_GetBuffer(obj, v, flags) < 0)
+        return 0;
+    if (v->ndim != ndim || strcmp(v->format, format) ||
+            v->itemsize != (format[0] == 'd' ? 8 : 4) ||
+            (uintptr_t)v->buf % v->itemsize) {
+        PyErr_SetString(PyExc_ValueError, "Unexpected sparse decoder buffer layout");
+        return 0;
+    }
+    return 1;
+}
+
+static PyObject *py_normalize(PyObject *self, PyObject *args) {
+    PyObject *image, *scale, *bg, *traces, *mag, *result = NULL;
+    Py_ssize_t offset;
+    Py_buffer v[5] = {{0}};
+    if (!PyArg_ParseTuple(args, "OnOOOO", &image, &offset, &scale, &bg, &traces, &mag))
+        return NULL;
+    if (!buffer(image, &v[0], "f", 2, 0) || !buffer(scale, &v[1], "d", 1, 0) ||
+        !buffer(bg, &v[2], "d", 1, 0) || !buffer(traces, &v[3], "f", 2, 1) ||
+        !buffer(mag, &v[4], "f", 1, 1))
+        goto done;
+    Py_ssize_t bits = v[0].shape[0], stride = v[0].shape[1], n = v[4].shape[0];
+    if (bits < 1 || bits > MAX_BITS || n < 1 || offset < 0 || offset > stride - n ||
+        v[1].shape[0] != bits || v[2].shape[0] != bits ||
+        v[3].shape[0] != bits || v[3].shape[1] != n) {
+        PyErr_SetString(PyExc_ValueError, "Incompatible calibration or image dimensions");
+        goto done;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    normalize((const float *)v[0].buf + offset, stride, v[1].buf, v[2].buf,
+              v[3].buf, v[4].buf, bits, n);
+    Py_END_ALLOW_THREADS
+    Py_INCREF(Py_None);
+    result = Py_None;
+done:
+    for (int i = 0; i < 5; i++)
+        PyBuffer_Release(&v[i]);
+    return result;
+}
+
+static PyObject *py_match(PyObject *self, PyObject *args) {
+    PyObject *traces, *plan, *ids, *scores, *result = NULL;
+    Py_buffer v[4] = {{0}};
+    if (!PyArg_ParseTuple(args, "OOOO", &traces, &plan, &ids, &scores))
+        return NULL;
+    if (!buffer(traces, &v[0], "f", 2, 0) || !buffer(plan, &v[1], "i", 2, 0) ||
+        !buffer(ids, &v[2], "i", 1, 1) || !buffer(scores, &v[3], "f", 1, 1))
+        goto done;
+    Py_ssize_t bits = v[0].shape[0], n = v[0].shape[1], codes = v[1].shape[0];
+    if (bits < 4 || bits > MAX_BITS || n < 1 || codes < 1 || codes > INT32_MAX ||
+        v[1].shape[1] != 4 || v[2].shape[0] != n || v[3].shape[0] != n) {
+        PyErr_SetString(PyExc_ValueError, "Incompatible sparse decoder dimensions");
+        goto done;
+    }
+    /* Own the validated indices while the GIL is released. */
+    int32_t *copy = PyMem_Malloc(v[1].len);
+    if (!copy) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    memcpy(copy, v[1].buf, v[1].len);
+    for (Py_ssize_t i = 0; i < 4 * codes; i++) {
+        if (copy[i] < 0 || copy[i] >= bits) {
+            PyMem_Free(copy);
+            PyErr_SetString(PyExc_ValueError, "Codeword bit outside trace");
+            goto done;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    match(v[0].buf, copy, (int)codes, bits, n, v[2].buf, v[3].buf);
+    Py_END_ALLOW_THREADS
+    PyMem_Free(copy);
+    Py_INCREF(Py_None);
+    result = Py_None;
+done:
+    for (int i = 0; i < 4; i++)
+        PyBuffer_Release(&v[i]);
+    return result;
+}
+
+static PyMethodDef methods[] = {
+    {"normalize", py_normalize, METH_VARARGS, "Calibrate and normalize a contiguous pixel range."},
+    {"match", py_match, METH_VARARGS, "Return the best weight-four dot product and index."},
+    {NULL, NULL, 0, NULL}
+};
+#endif
+
+static struct PyModuleDef module = {
+    PyModuleDef_HEAD_INIT, "_sparse_decode", NULL, -1, NULL
+};
+
+PyMODINIT_FUNC PyInit__sparse_decode(void) {
+#if defined(WIDE)
+    if (__builtin_cpu_supports("avx512f"))
+        module.m_methods = methods;
+#endif
+    return PyModule_Create(&module);
+}

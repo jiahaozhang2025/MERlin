@@ -14,6 +14,11 @@ from merlin.util import binary
 from merlin.data import codebook as mcodebook
 
 try:
+    from merlin.util import _sparse_decode
+except ImportError:
+    _sparse_decode = None
+
+try:
     import torch
     TORCH_AVAILABLE = True
 except ImportError:
@@ -213,6 +218,78 @@ class PixelBasedDecoder(object):
 
         return best_indices, best_dists, top1_probability
                        
+    def _try_sparse_decode(self, images, scales, backgrounds, distanceThreshold,
+                           magnitudeThreshold, decodeMask, chunkSize, returnTraces):
+        """Match normalized weight-four codewords, or defer to blocked Torch."""
+        if not hasattr(_sparse_decode, 'match'):
+            return None
+        bits, rows, cols = images.shape
+        if (not 4 <= bits <= 64 or not rows or cols < 2 or chunkSize == 1
+                or images.dtype != np.float32
+                or not images.flags.c_contiguous or not images.flags.aligned
+                or self._decodingMatrix.shape[1] != bits
+                or any(a.dtype != np.float64 or a.shape != (bits,)
+                       or not a.flags.c_contiguous or not a.flags.aligned
+                       for a in (scales, backgrounds))
+                or not np.all(scales > 0) or not np.isfinite(scales).all()
+                or not np.isfinite(backgrounds).all()):
+            return None
+        book = self._decodingMatrix.astype(np.float32, copy=False)
+        if (len(book) < 2 or not np.all((book == 0) | (book == 0.5))
+                or not np.all(np.count_nonzero(book, axis=1) == 4)):
+            return None
+        # np.nonzero traverses each row in ascending bit order, as in GEMM.
+        plan = np.ascontiguousarray(np.nonzero(book)[1].reshape(-1, 4), np.int32)
+        pixels = images.reshape(bits, -1)
+        size = rows * cols
+        decoded = np.empty(size, np.int32)
+        magnitudes = np.empty(size, np.float32)
+        distances = np.empty(size, np.float32)
+        normalized = np.empty_like(pixels) if returnTraces else None
+        scaleSeconds = matchSeconds = 0.0
+        # Bound the working set even when called on a whole plane.
+        blockSize = 8192
+        scratch = np.empty(bits * min(blockSize, size), np.float32)
+        for first in range(0, size, blockSize):
+            started = time.perf_counter()
+            stop = min(first + blockSize, size)
+            traces = scratch[:bits * (stop - first)].reshape(bits, -1)
+            norms = magnitudes[first:stop]
+            _sparse_decode.normalize(pixels, first, scales, backgrounds, traces, norms)
+            if not np.isfinite(norms).all():
+                return None
+            if returnTraces:
+                normalized[:, first:stop] = traces
+            scaleSeconds += time.perf_counter() - started
+
+            started = time.perf_counter()
+            _sparse_decode.match(traces, plan, decoded[first:stop], distances[first:stop])
+            matchSeconds += time.perf_counter() - started
+
+        started = time.perf_counter()
+        active = magnitudes >= magnitudeThreshold
+        if decodeMask is not None:
+            active &= decodeMask.ravel() > 0
+        # A single active trace in a Torch chunk uses matrix-vector reduction,
+        # which can round differently. Let Torch handle those strips.
+        counts = np.count_nonzero(active.reshape(rows, cols), axis=1)
+        blockCounts = np.add.reduceat(counts, np.arange(0, rows, DOT_PRODUCT_ROW_BLOCK))
+        if np.any(blockCounts % chunkSize == 1):
+            return None
+
+        # Keep Torch's sqrt rounding. Rejected active pixels keep their
+        # measured distance, whereas excluded pixels have the sentinel 2.
+        scores = torch.from_numpy(distances)
+        scores.neg_().add_(1.0).mul_(2.0).clamp_min_(0.0).sqrt_()
+        decoded[(~active) | (distances > distanceThreshold)] = -1
+        distances[~active] = 2.0
+        matchSeconds += time.perf_counter() - started
+        self.last_decode_timings.update(
+            scale_normalize_seconds=scaleSeconds, decode_core_seconds=matchSeconds)
+        return (decoded.reshape(rows, cols), magnitudes.reshape(rows, cols),
+                normalized.reshape(images.shape) if returnTraces else None,
+                distances.reshape(rows, cols))
+
     def _decode_dot_product_blocks(
             self, images, scaleFactors, backgrounds, distanceThreshold,
             magnitudeThreshold, decodeMask, chunkSize, returnTraces):
@@ -321,6 +398,8 @@ class PixelBasedDecoder(object):
             dotProductBackend: 'blocked' streams row blocks for PyTorch
                 dot-product decoding with lowPassSigma=0. It returns None
                 for the trace map when accumulatePixelTraces is False.
+                'sparse' uses the optional weight-four CPU kernel when
+                supported and falls back to 'blocked' otherwise.
                 Other metrics and filtering use the existing implementation.
             
         Returns:
@@ -337,8 +416,8 @@ class PixelBasedDecoder(object):
         """
         self.last_decode_timings = {}
         self.last_softmax_top1_probability = None
-        if dotProductBackend not in ('torch', 'blocked'):
-            raise ValueError('dotProductBackend must be torch or blocked')
+        if dotProductBackend not in ('torch', 'blocked', 'sparse'):
+            raise ValueError('dotProductBackend must be torch, blocked or sparse')
 
         if tilingFactor is not None and tilingFactor > 1:
             image_shape = imageData.shape[1:]
@@ -485,11 +564,17 @@ class PixelBasedDecoder(object):
         if backgrounds is None:
             backgrounds = self._backgrounds
 
-        if (dotProductBackend == 'blocked' and distanceMetric == 'dot_product'
+        if (dotProductBackend in ('blocked', 'sparse') and distanceMetric == 'dot_product'
                 and lowPassSigma == 0 and TORCH_AVAILABLE):
             chunkSize = int(decodeChunkSize)
             if chunkSize < 1:
                 raise ValueError('decodeChunkSize must be positive')
+            if dotProductBackend == 'sparse':
+                result = self._try_sparse_decode(
+                    imageData, scaleFactors, backgrounds, distanceThreshold,
+                    magnitudeThreshold, decodeMask, chunkSize, accumulatePixelTraces)
+                if result is not None:
+                    return result
             return self._decode_dot_product_blocks(
                 imageData, scaleFactors, backgrounds, distanceThreshold,
                 magnitudeThreshold, decodeMask, chunkSize, accumulatePixelTraces)
@@ -930,7 +1015,7 @@ class PixelBasedDecoder(object):
         distance SCALE that distanceThreshold is compared against. It is
         computed once at construction, so it costs nothing at decode time.
         The structure it hides is exploited instead by the sparse backend,
-        which sums the 4 on-bits directly (see _build_sparse_codebook).
+        which sums the 4 on-bits directly (see _try_sparse_decode).
 
         An includeErrors branch used to live here, adding every single-bit
         flip of every codeword. It was dead -- the one call site passes no
