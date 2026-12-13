@@ -60,6 +60,12 @@ class SparseDecodeTest(unittest.TestCase):
         self.check_outputs(images, False)
 
     @unittest.skipUnless(hasattr(decoding._sparse_decode, 'match'), 'requires AVX-512 kernel')
+    def test_optimize_first_iteration_scales(self):
+        images = self.rng.random((22, 13, 49), dtype=np.float32)
+        for scales in (np.ones(22, np.float32), np.linspace(.5, 2, 22, dtype=np.float32)):
+            self.check_outputs(images, True, scaleFactors=scales, backgrounds=np.zeros(22))
+
+    @unittest.skipUnless(hasattr(decoding._sparse_decode, 'match'), 'requires AVX-512 kernel')
     def test_masked_calibration_and_partial_tiles(self):
         images = self.rng.uniform(-3, 27, (22, 69, 143)).astype('f4')
         mask = self.rng.integers(-1, 3, size=images.shape[1:])

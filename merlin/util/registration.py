@@ -75,13 +75,13 @@ def estimate_transform_from_points(
     return tform
 
 
-def lsradialcenterfit(m, b, w):
+def lsradialcenterfit(m, b, w, axis=None):
     wm2p1 = w / (m * m + 1)
-    sw = np.sum(wm2p1)
-    smmw = np.sum(m * m * wm2p1)
-    smw = np.sum(m * wm2p1)
-    smbw = np.sum(m * b * wm2p1)
-    sbw = np.sum(b * wm2p1)
+    sw = np.sum(wm2p1, axis=axis)
+    smmw = np.sum(m * m * wm2p1, axis=axis)
+    smw = np.sum(m * wm2p1, axis=axis)
+    smbw = np.sum(m * b * wm2p1, axis=axis)
+    sbw = np.sum(b * wm2p1, axis=axis)
     det = smw * smw - smmw * sw
     xc = (smbw * sw - smw * sbw) / det
     yc = (smbw * smw - smmw * sbw) / det
@@ -149,6 +149,45 @@ def refine_position(image, x, y, cropSize=4) -> Tuple[float, float]:
     subImage = image[int(y + 2 - cropSize):int(y + cropSize),
                      int(x - cropSize + 2):int(x + cropSize)]
     return radial_center(subImage)
+
+
+def radial_centers(patches: np.ndarray) -> np.ndarray:
+    """Fit the 6 by 6 windows used by refine_position with cropSize=4.
+
+    Keep float64 arithmetic, the tap order of scipy.signal.convolve2d
+    and the scalar treatment of singular or non-finite gradients.
+    """
+    images = np.ascontiguousarray(patches, dtype=np.float64)
+    if images.ndim != 3 or images.shape[1:] != (6, 6):
+        raise ValueError('Expected a stack of 6 by 6 windows')
+
+    def smooth(delta):
+        padded = np.pad(delta, ((0, 0), (1, 1), (1, 1)))
+        result = np.zeros(delta.shape, dtype=np.float64)
+        for row in (2, 1, 0):
+            for col in (2, 1, 0):
+                result += padded[:, row:row + 5, col:col + 5] * (1.0 / 9)
+        return result
+
+    fu = smooth(images[:, :-1, 1:] - images[:, 1:, :-1])
+    fv = smooth(images[:, :-1, :-1] - images[:, 1:, 1:])
+    mag = fu * fu + fv * fv
+    grid = np.arange(-2, 3, dtype=np.float64)
+    xx, yy = grid[None, None, :], grid[None, :, None]
+    axes = (1, 2)
+    with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+        m = -(fv + fu) / (fu - fv)
+        b = yy - m * xx
+        total = mag.sum(axis=axes, keepdims=True)
+        dx = xx - (mag * xx).sum(axis=axes, keepdims=True) / total
+        dy = yy - (mag * yy).sum(axis=axes, keepdims=True) / total
+        w = mag / np.sqrt(dx * dx + dy * dy)
+        xc, yc = lsradialcenterfit(m, b, w, axis=axes)
+        result = np.column_stack((xc + 3.5, yc + 3.5))
+        valid = np.isfinite(m).all(axis=axes) & np.isfinite(result).all(axis=1)
+        for i in np.flatnonzero(~valid):
+            result[i] = radial_center(images[i])
+    return result
 
 
 def windowed_phase_cross_correlation(

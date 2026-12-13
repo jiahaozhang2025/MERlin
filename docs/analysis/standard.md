@@ -62,8 +62,15 @@ transferring these settings to a different experiment.
 The example starts with one Optimize worker and one z plane at a time
 in Decode. Increase `num_workers` on the `Optimize` task after measuring the
 memory needed by one worker. Iterations depend on one another, so the
-workers parallelize fragments within an iteration. A full-resolution
-Optimize fragment can exceed 4 GiB even with one worker.
+workers parallelize fragments within an iteration.
+
+[Optimize](../../DETAILED_WALKTHROUGH.md#optimize) uses
+`"optimize_backend": "auto"` by default. With compatible native extensions,
+this example reads each bit once per fragment and reuses the registered
+raw pixels for chromatic calibration. Keep `chromatic_on_preprocessed`
+off to preserve that calibration. To reproduce the previous execution
+path, set `"optimize_backend": "legacy"` in the Optimize parameters.
+Full-plane fallbacks and larger acquisitions can exceed 4 GiB per worker.
 
 The [accelerated Decode defaults](../../DETAILED_WALKTHROUGH.md#decode)
 select compatible strip processing and DAX read-ahead automatically.

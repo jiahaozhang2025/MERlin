@@ -117,12 +117,18 @@ major change was made.
 
 ### Optimize (`merlin/analysis/optimize.py`)
 
+- `optimize_backend` defaults to `auto`. Compatible CPU jobs reuse Decode's
+  row strips and sparse or blocked dot products. Standard 2D fragments
+  sample registered raw neighborhoods from the same readouts, batch the
+  radial fits and measure scale factors in groups of equally sized spot
+  bounding boxes. Set it to `legacy` for the previous execution path.
+- Fragment timing now includes chromatic measurements and diagnostic TIFFs.
 - `finalize()`: Computes shared scale factors, backgrounds, barcode counts, and
   chromatic corrections once instead of repeating them in downstream tasks.
 - `chromatic_from_fragments`: Defaults to collecting chromatic displacement
   samples during enabled chromatic optimization and pooling one final fit.
-- `chromatic_on_preprocessed`: Reuses the preprocessed image stack for
-  chromatic sampling instead of loading another warped stack.
+- `chromatic_on_preprocessed` selects filtered pixels for chromatic sampling.
+  This changes the measured positions and remains off by default.
 - `chromatic_threads`: Parallelizes FOV/z chromatic sampling only when
   `chromatic_from_fragments` is disabled.
 - `OptimizeLoop`: Declares a chain of optimize iterations once in the analysis

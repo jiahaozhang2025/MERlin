@@ -141,6 +141,50 @@ def _grouped_spot_statistics(labels, decoded, magnitudes, distances, traces, min
             np.frombuffer(stats, np.float32).reshape(4 + channels, -1))
 
 
+def _component_traces(labels, decoded, magnitudes, traces, extractBackgrounds):
+    """Compute regionprops' masked bounding-box measurements in small batches.
+
+    A spot's rectangle includes zeros outside its component. Those zeros
+    affect both the mean denominator and the optional minimum. Group equal
+    rectangles so each reduction keeps the same row-major pixel order.
+    """
+    from scipy.ndimage import find_objects
+
+    groups = {}
+    count = 0
+    for label, box in enumerate(find_objects(labels), start=1):
+        if box is None:
+            continue
+        y, x = box
+        shape = (y.stop - y.start, x.stop - x.start)
+        groups.setdefault(shape, []).append((count, label, y.start, x.start))
+        count += 1
+
+    ids = np.empty(count, dtype=np.intp)
+    means = np.empty((count, len(traces)), dtype=traces.dtype)
+    minima = np.empty_like(means) if extractBackgrounds else None
+    for (height, width), group in groups.items():
+        size = height * width
+        batch = max(1, 1048576 // (size * len(traces)))
+        dy, dx = np.divmod(np.arange(size), width)
+        for start in range(0, len(group), batch):
+            index, label, top, left = np.asarray(group[start:start + batch]).T
+            rows = top[:, None] + dy
+            cols = left[:, None] + dx
+            mask = labels[rows, cols] == label[:, None]
+            # All pixels in a connected label have the same barcode ID.
+            first = mask.argmax(axis=1)
+            ids[index] = decoded[top + dy[first], left + dx[first]]
+            mag = magnitudes[rows, cols] * mask
+            pixels = np.ascontiguousarray(traces[:, rows, cols])
+            pixels *= mask
+            pixels *= mag
+            means[index] = pixels.mean(axis=2).T
+            if extractBackgrounds:
+                minima[index] = pixels.min(axis=2).T
+    return ids, means, minima
+
+
 class PixelBasedDecoder(object):
 
     def __init__(self, codebook: mcodebook.Codebook,
@@ -254,6 +298,11 @@ class PixelBasedDecoder(object):
         if not hasattr(_sparse_decode, 'match'):
             return None
         bits, rows, cols = images.shape
+        # Optimize seeds the first round with float32 scales. Subtraction
+        # of float64 backgrounds already promotes the residual and the
+        # subsequent division to float64 in the blocked implementation.
+        if backgrounds.dtype == np.float64 and scales.dtype == np.float32:
+            scales = scales.astype(np.float64)
         if (not 4 <= bits <= 64 or not rows or cols < 2 or chunkSize == 1
                 or images.dtype != np.float32
                 or not images.flags.c_contiguous or not images.flags.aligned
@@ -932,7 +981,8 @@ class PixelBasedDecoder(object):
 
     def extract_refactors(
             self, decodedImage, pixelMagnitudes, normalizedPixelTraces,
-            extractBackgrounds = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            extractBackgrounds=False, *, compact=False
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Calculate the scale factors that would result in the mean
         on bit intensity for each bit to be equal.
 
@@ -949,6 +999,8 @@ class PixelBasedDecoder(object):
             decodedImage
             pixelMagnitudes
             normalizedPixelTraces
+            extractBackgrounds: Also estimate the off-bit backgrounds.
+            compact: Batch float32 2D spot measurements by bounding box.
 
         Returns:
              a tuple containing an array of the scale factors, an array
@@ -966,20 +1018,19 @@ class PixelBasedDecoder(object):
         labels = morphology.remove_small_objects(labels, 
                                                 min_size = self.refactorAreaThreshold)
 
+        if (compact and decodedImage.ndim == 2 and normalizedPixelTraces.ndim == 3
+                and normalizedPixelTraces.dtype == pixelMagnitudes.dtype == np.float32):
+            ids, means, minima = _component_traces(
+                labels, decodedImage, pixelMagnitudes, normalizedPixelTraces, extractBackgrounds)
+            return self._aggregate_refactors(ids, means, minima)
+
         # get props of decoded regions to find the barcode id
         properties = measure.regionprops_table(labels,
                     intensity_image = decodedImage,
                     properties=('area', 'intensity_mean'), # intensity_mean is just a way to get barcode id
                     cache=False)
 
-        # this dataframe stores the barcode identity
-        df = pandas.DataFrame()
-        df['barcode_id']  = (properties['intensity_mean']).astype(int)
-
-        # count the barcodes seen
-        barcodesSeen = np.zeros(self._barcodeCount)
-        vc = df['barcode_id'].value_counts()
-        barcodesSeen[vc.index] = vc.values
+        ids = properties['intensity_mean'].astype(int)
 
         # deal with the image intensity traces
         # annoying but to save time put the pixel mag and pixel traces together
@@ -1000,14 +1051,19 @@ class PixelBasedDecoder(object):
         # this returns #labels x numbits+1 x num_pixels in label
         # where a label is an identified spot
 
-        # do background refactors here since it uses the same traces
-        if extractBackgrounds:
+        means = np.array([np.mean(t[0] * t[1:], axis=1) for t in image_intensity_traces])
+        minima = (np.array([np.min(t[0] * t[1:], axis=1) for t in image_intensity_traces])
+                  if extractBackgrounds else None)
+        return self._aggregate_refactors(ids, means, minima)
+
+    def _aggregate_refactors(self, ids, means, minPixelTrace):
+        """Combine spot measurements in label order for both extraction paths."""
+        df = pandas.DataFrame({'barcode_id': ids})
+        barcodesSeen = np.zeros(self._barcodeCount)
+        vc = df['barcode_id'].value_counts()
+        barcodesSeen[vc.index] = vc.values
+        if minPixelTrace is not None:
             sumMinPixelTraces = np.zeros((self._barcodeCount, self._bitCount))
-            # first item is pixelmag which is mult by pixeltrace
-            # this finds the minimum value in each region in each bit image
-            # it retuns a #labels x #bits array
-            minPixelTrace = np.array([np.min(t[0] * t[1:], axis = 1) 
-                                      for t in image_intensity_traces])
             # dataframe with barcode_id and min pixel trace
             df_min = pandas.concat([df,pandas.DataFrame(minPixelTrace)], 
                                    axis = 1)
@@ -1033,8 +1089,7 @@ class PixelBasedDecoder(object):
 
         # back to calculating refactors
         # this is mean of pixelmag * pixeltrace for every pixel
-        meanPixelTrace = np.array([np.mean(t[0] * t[1:], axis = 1) 
-                                for t in image_intensity_traces]) - backgroundRefactors
+        meanPixelTrace = means - backgroundRefactors
         normPixelTrace = meanPixelTrace/np.linalg.norm(meanPixelTrace, axis = 1)[:,None]
 
         # dataframe with the barcode id and norm pixel trace

@@ -39,7 +39,8 @@ with MERlin. Example analysis files are in
 
 - [Standard MERFISH](docs/analysis/standard.md) uses 2D fiducial registration,
   iterative calibration and adaptive barcode filtering. The
-  [analysis JSON](docs/analysis/standard.json) uses the accelerated Decode defaults.
+  [analysis JSON](docs/analysis/standard.json) uses the accelerated
+  [Optimize](DETAILED_WALKTHROUGH.md#optimize) and Decode defaults.
 - [confocal](docs/analysis/confocal.md): a complete analysis for a confocal
   acquisition.
 - [stitched_decoding](docs/analysis/stitched_decoding.md): the whole sample

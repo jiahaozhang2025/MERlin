@@ -551,6 +551,63 @@ translation, so a `PolyWarp` with `rotation_task` is refused.
 
 ## Optimize
 
+**`optimize_backend`** defaults to `auto`. Set it in `OptimizeLoop` or in an
+individual `OptimizeIteration`. Each fragment still uses the selected FOV
+and z plane, the previous iteration's calibration and the same thresholds.
+Use `legacy` to run the original whole-plane matching, region measurements
+and per-spot fitting for comparison.
+
+For untiled CPU dot products with PyTorch, Optimize tries the sparse
+weight-four matcher and falls back to blocked matching. The first
+iteration's float32 scale factors can use the same kernel because
+subtracting float64 backgrounds already makes the division float64.
+The scale factors saved on disk keep their original type.
+
+The standard 2D workflow loads each bit once. With the native warp
+extension and compatible local filters, Optimize decodes in 256-row
+bands and assembles the entire plane before labeling spots. A spot can
+therefore span a band boundary. Optimize retains the corrected frames
+and round translations until the spot positions are known. On square
+frames with the same warp task, it interpolates only the 6 by 6 raw
+neighborhoods needed for chromatic measurements. This avoids a second
+read and warp of the full stack. Incompatible settings keep the original
+image source, including any requested hot-pixel correction.
+
+The radial fits run in batches and use the scalar fit for singular
+gradients. Each color pair retains the original barcode and on-bit order.
+For float32 traces, grouping spot rectangles by size avoids stacking
+another copy of the full magnitude and trace images. The calculation
+keeps the zeros outside each component inside its rectangle, which
+affect both the mean and the optional background minimum.
+
+Fragment totals include setup, calibration, barcode output, chromatic
+measurements and optional TIFF writing. Earlier totals stopped after
+barcode writing. Compare complete fragment times when benchmarking.
+
+**Example timing.** On 3200 × 3200 images with 22 readouts and a
+252-word codebook, ten iterations of 12 fragments took 128 seconds with
+four workers, each allocated one CPU core and 4 GiB. This benchmark ran
+the fragment tasks and each iteration's finalizer, starting from saved
+registration transforms. It excludes worker startup and leaves Optimize
+TIFFs off as in [standard.json](docs/analysis/standard.json). The example
+JSON starts with one worker, so its elapsed time will differ.
+
+| Work per fragment | Mean seconds |
+| --- | ---: |
+| Read, register and filter | 1.76 |
+| Match pixels | 0.80 |
+| Measure scale factors and extract spots | 0.55 |
+| Measure chromatic samples | 0.63 |
+| Setup, output and remaining work | 0.13 |
+| Complete fragment | 3.88 |
+
+Across all 120 fragments, the 2,575,418 saved barcode rows, 15,452,508
+chromatic sample pairs and all ten rounds of calibration matched the
+archived run exactly. On a separate fragment with TIFFs enabled, the
+original path exceeded 4 GiB. A control with memory-bounded matching
+and the original scalar position fits took 53.28 seconds. The automatic
+path took 4.04 seconds on that fragment, including TIFF output.
+
 **`finalize()`**. Each optimize iteration's scale factors, backgrounds,
 barcode counts and chromatic corrections used to be computed lazily, on the
 first request. That came when the next iteration's fragments started, all at
@@ -565,11 +622,10 @@ displacement samples, and `finalize()` pools them into a single fit. That gives
 the same fit as one job. Averaging per-fragment fits instead would let fragments
 with few barcodes distort the rotation and scale.
 
-**`chromatic_on_preprocessed`**. Measures those samples on the preprocessed
-images already in memory instead of loading the warped images again. It is
-faster, but not equivalent: preprocessing clips negative values, which shifts
-spot centroids slightly. It is therefore off by default. The warped images it
-loads instead get the preprocess task's hot-pixel correction, if it has one.
+**`chromatic_on_preprocessed`** selects the preprocessed stack for these
+measurements. Preprocessing clips negative values, which can shift the spot
+centroids slightly. This setting stays off by default, so the fit uses
+registered raw intensities.
 
 **Crop region** (`scale_factor_region` `crop`). Decode applies the scale
 factors only inside each FOV's crop region, the per-codebook region (fixed

@@ -142,6 +142,46 @@ class _Translation:
             *self.x, *y, self.scratch, self.minimum, self.maximum, output)
         return output
 
+    def sample(self, rows, cols):
+        """Sample registered raw pixels before float32 filtering.
+
+        Chromatic calibration needs the camera's original precision. Apply
+        exactly the horizontal then vertical interpolation from read(), but
+        keep corrected floating channels in double precision.
+        """
+        if self.identity:
+            return self.image[rows, cols]
+        left, right, dx = (a[cols] for a in self.x)
+        top, bottom, dy = (a[rows] for a in self.y)
+
+        def horizontal(y):
+            a = np.where((y < 0) | (left < 0), 0, self.image[y, left])
+            b = np.where((y < 0) | (right < 0), 0, self.image[y, right])
+            return (1.0 - dx) * a + dx * b
+
+        values = (1.0 - dy) * horizontal(top) + dy * horizontal(bottom)
+        np.clip(values, self.minimum, self.maximum, out=values)
+        return values.astype(self.image.dtype, copy=False)
+
+
+class RegisteredPlane:
+    """Hold the corrected channels and translation plans for one plane."""
+
+    def __init__(self, plans):
+        self.plans = plans
+        shape = plans[0].image.shape
+        if any(p.image.shape != shape for p in plans):
+            raise UnsupportedStripInput("All strip inputs must share the same shape")
+        self.shape = (len(plans), *shape)
+
+    def patches(self, channels, rows, cols):
+        """Gather only the neighborhoods used for chromatic calibration."""
+        out = np.empty((len(channels), rows.shape[1], cols.shape[2]), np.float64)
+        for c in np.unique(channels):
+            keep = channels == c
+            out[keep] = self.plans[c].sample(rows[keep], cols[keep])
+        return out
+
 
 def _check_preprocess(task, correction):
     from merlin.analysis.preprocess import DeconvolutionPreprocess
@@ -263,13 +303,8 @@ def _filter_strip(task, image, *, region=None, out=None):
     return image
 
 
-def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader=None):
-    """Decode through row bands and return whole-plane arrays and preprocessing time.
-
-    The callback receives a reusable band and its slice in output coordinates.
-    Its returned arrays are copied into the plane before reusing the band.
-    """
-    started = perf_counter()
+def prepare_plane(task, fov, z, correction, raw_reader=None):
+    """Load each bit once, in codebook order, and plan its two warps."""
     _check_preprocess(task, correction)
     dataset = task.dataSet
     z_position = dataset.z_index_to_position(z)
@@ -285,22 +320,37 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
         plans.append(_Translation(corrected, task.warpTask.get_transformation(fov, channel), extrema))
         del raw, corrected
 
-    image_height, image_width = plans[0].image.shape
+    return RegisteredPlane(plans)
+
+
+def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader=None,
+                 *, prepared=None):
+    """Decode through row bands and return whole-plane arrays and preprocessing time.
+
+    The callback receives a reusable band and its slice in output coordinates.
+    Its returned arrays are copied into the plane before reusing the band.
+    Optimize can retain the prepared plane to sample raw neighborhoods later.
+    """
+    started = perf_counter()
+    if prepared is None:
+        prepared = prepare_plane(task, fov, z, correction, raw_reader)
+    plans = prepared.plans
+    image_height, image_width = prepared.shape[1:]
     r0, r1, c0, c1 = crop if crop is not None else (0, image_height, 0, image_width)
     rows, cols = r1 - r0, c1 - c0
     halo = sum(int(np.ceil(2 * (sigma or 0))) for sigma in (task._highPassSigma, task._lowPassSigma))
     processing_seconds = perf_counter() - started
     plane = None
     # A flat allocation keeps even the shorter final band contiguous.
-    buffer = np.empty(len(channels) * min(height, rows) * cols, dtype=np.float32)
+    buffer = np.empty(len(plans) * min(height, rows) * cols, dtype=np.float32)
     for row in range(0, rows, height):
         started = perf_counter()
         stop = min(rows, row + height)
         first = max(0, r0 + row - halo)
         last = min(image_height, r0 + stop + halo)
         inner = slice(r0 + row - first, r0 + stop - first)
-        band = buffer[:len(channels) * (stop - row) * cols].reshape(
-            len(channels), stop - row, cols)
+        band = buffer[:len(plans) * (stop - row) * cols].reshape(
+            len(plans), stop - row, cols)
         region = (inner, slice(c0, c1))
         for index, plan in enumerate(plans):
             aligned = plan.read(first, last)

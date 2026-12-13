@@ -18,6 +18,7 @@ from merlin.analysis import decode
 from merlin.core import analysistask
 from merlin.util import decoding
 from merlin.util import registration
+from merlin.util import stripdecode
 from merlin.util import aberration
 from merlin.data.codebook import Codebook
 
@@ -27,6 +28,61 @@ from merlin.data.codebook import Codebook
 # crop region, as an image-space Decode decodes it; 'full_frame' = the whole
 # decoded frame (the behaviour before). See OptimizeIteration.__init__.
 SCALE_FACTOR_REGIONS = ('crop', 'full_frame')
+
+
+def _batch_chromatic_samples(codebook, bitColors, images, barcodes):
+    """Preserve barcode order and the original on-bit pair order in each color group."""
+    colors = sorted(set(bitColors))
+    colorIds = np.array([colors.index(c) for c in bitColors])
+    parts = {(i, j): [] for i in range(len(colors)) for j in range(i, len(colors))}
+    xy = barcodes[['x', 'y']].to_numpy(dtype=np.float64)
+    # Apply the same ten-pixel edge exclusion as the scalar fit.
+    keep = ((xy > 10) & (xy < np.asarray(images.shape[1:]) - 10)).all(axis=1)
+    xy = xy[keep]
+    ids = barcodes['barcode_id'].to_numpy(dtype=int)[keep]
+    unique, inverse = np.unique(ids, return_inverse=True)
+    words = np.array([codebook.get_barcode(i) for i in unique], dtype=bool).reshape(
+        len(unique), len(bitColors))
+    delta = np.arange(-2, 4)
+    # Bound temporary gradients, including for codebooks with mixed weights.
+    batch = max(1, 4096 // int(words.sum(axis=1).max(initial=1)))
+    for start in range(0, len(ids), batch):
+        s = slice(start, start + batch)
+        spots, bits = np.nonzero(words[inverse[s]])
+        if not len(bits):
+            continue
+        x, y = xy[s][spots].astype(np.intp).T
+        rows = y[:, None, None] + delta[:, None]
+        cols = x[:, None, None] + delta
+        if isinstance(images, stripdecode.RegisteredPlane):
+            windows = images.patches(bits, rows, cols)
+        else:
+            windows = images[bits[:, None, None], rows, cols]
+        refined = registration.radial_centers(windows)
+
+        # triu_indices enumerates the same ordered pairs as combinations.
+        # Discard nonexistent pairs before gathering variable-weight words.
+        sizes = np.bincount(spots, minlength=len(xy[s]))
+        offsets = sizes.cumsum() - sizes
+        left, right = np.triu_indices(int(sizes.max()), k=1)
+        row, pair = np.nonzero(right < sizes[:, None])
+        i, j = offsets[row] + left[pair], offsets[row] + right[pair]
+        a, b = colorIds[bits[i]], colorIds[bits[j]]
+        lo, hi = np.minimum(a, b), np.maximum(a, b)
+        # Equal-color pairs use i minus j, as in the scalar implementation.
+        diff = np.where((a < b)[:, None], refined[j] - refined[i],
+                        refined[i] - refined[j])
+        for key, group in parts.items():
+            selected = (lo == key[0]) & (hi == key[1])
+            if selected.any():
+                group.append((xy[s][row[selected]], diff[selected]))
+
+    out = {c: {} for c in colors}
+    for (i, j), group in parts.items():
+        out[colors[i]][colors[j]] = tuple(
+            np.concatenate([item[k] for item in group]) if group else np.empty((0, 2))
+            for k in range(2))
+    return out
 
 
 class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
@@ -44,6 +100,9 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         # defaults filled in below. The rename migration needs this so an
         # explicit new-style setting always beats a stale old-style one.
         explicitParameters = set(parameters or {})
+
+        if self.parameters.setdefault('optimize_backend', 'auto') not in ('auto', 'legacy'):
+            raise ValueError('optimize_backend must be auto or legacy')
 
         if 'distance_metric' not in self.parameters:
             self.parameters['distance_metric'] = 'dot_product'
@@ -407,6 +466,9 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         """
         codebook = self.get_codebook()
         bitColors = self._get_bit_colors()
+        if (self.parameters.get('optimize_backend', 'auto') == 'auto'
+                and images.shape[1] == images.shape[2]):
+            return _batch_chromatic_samples(codebook, bitColors, images, barcodes)
         usedColors = sorted(set(bitColors))
         out = {u: {v: ([], []) for v in usedColors if v >= u} for u in usedColors}
         X = barcodes['x'].to_numpy(float)
@@ -569,9 +631,10 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         reads, so they count nowhere. di itself is never modified.
         """
         extractBackgrounds = self.parameters['optimize_background']
+        compact = self.parameters['optimize_backend'] == 'auto'
         if self.parameters['scale_factor_region'] == 'full_frame':
             refactors, backgrounds, barcodesSeen = decoder.extract_refactors(
-                di, pm, npt, extractBackgrounds=extractBackgrounds)
+                di, pm, npt, extractBackgrounds=extractBackgrounds, compact=compact)
             barcodes = self._crop_barcodes(decoder.extract_barcodes_with_index(
                 di, pm, npt, d, fov, 0, zIndex, minimumArea=areaThreshold),
                 fov)
@@ -601,7 +664,7 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                 barcodes = barcodes[keep]
         refactors, backgrounds, barcodesSeen = decoder.extract_refactors(
             windowDi, windowPm, windowNpt,
-            extractBackgrounds=extractBackgrounds)
+            extractBackgrounds=extractBackgrounds, compact=compact)
         return refactors, backgrounds, barcodesSeen, barcodes
 
     def _crop_record(self, fov: int) -> dict:
@@ -729,7 +792,14 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
             chromaticCorrector, **extra)
             for b in self.get_codebook().get_bit_names()])
 
+    def _use_accelerated_matching(self):
+        p = self.parameters
+        return (p['optimize_backend'] == 'auto' and decoding.TORCH_AVAILABLE
+                and p['distance_metric'] == 'dot_product' and not p['use_gpu']
+                and (p['tiling_factor'] or 0) <= 1)
+
     def _run_analysis(self, fragmentIndex):
+        started = time.perf_counter()
         preprocessTask = self.dataSet.load_analysis_task(
                 self.parameters['preprocess_task'])
         codebook = self.get_codebook()
@@ -754,43 +824,66 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
             np.array([fovIndex, zIndex]), 'select_frame', self.analysisName,
             resultIndex=fragmentIndex)
 
-        t0 = time.time()
+        t0 = time.perf_counter()
 
         chromaticCorrector = aberration.RigidChromaticCorrector(
             chromaticTransformations, self.get_reference_color())
-        warpedImages = preprocessTask.get_processed_image_set(
-            fovIndex, zIndex=zIndex, chromaticCorrector=chromaticCorrector)
-
-        t1 = time.time()
-
         decoder = decoding.PixelBasedDecoder(codebook)
         areaThreshold = self.parameters['area_threshold']
-        distance_threshold = self.parameters['distance_threshold']
         decoder.refactorAreaThreshold = areaThreshold
-
-        # this defaults to zero and will cause no change
         decoder.barcodesSeenThreshold = self.parameters['min_barcodes_for_refactoring']
-
+        useFast = self._use_accelerated_matching()
+        needSamples = (self.parameters['optimize_chromatic_correction']
+                       and self.parameters['chromatic_from_fragments'])
+        needFiltered = needSamples and self.parameters['chromatic_on_preprocessed']
         decodeMask = None
-        if self.parameters['use_segmentation_mask']: # masked decode
+        if self.parameters['use_segmentation_mask']:
             decodeMask = self.get_segmentation_mask(fovIndex, zIndex)
-            
-        di, pm, npt, d = decoder.decode_pixels(warpedImages,
-                                            scaleFactors,
-                                            backgrounds,
-                                            decodeMask = decodeMask,
-                                            lowPassSigma = 0,
-                                            tilingOverlap = self.parameters['tiling_overlap'],
-                                            tilingNumThreads = self.parameters['tiling_num_threads'],
-                                            neighborNumJobs = 1 if self.parameters['tiling_num_threads'] > 1 else -1,
-                                            distanceThreshold = distance_threshold,
-                                            magnitudeThreshold = float(
-                                                self.parameters['optimize_magnitude_threshold']),
-                                            distanceMetric = self.parameters['distance_metric'],
-                                            useGpu = self.parameters['use_gpu'],
-                                            tilingFactor = self.parameters['tiling_factor'])
-        
-        t2 = time.time()
+
+        def match(images, rows):
+            mask = None if decodeMask is None else decodeMask[rows]
+            return decoder.decode_pixels(
+                images, scaleFactors, backgrounds, decodeMask=mask, lowPassSigma=0,
+                tilingOverlap=self.parameters['tiling_overlap'],
+                tilingNumThreads=self.parameters['tiling_num_threads'],
+                neighborNumJobs=1 if self.parameters['tiling_num_threads'] > 1 else -1,
+                distanceThreshold=self.parameters['distance_threshold'],
+                magnitudeThreshold=float(self.parameters['optimize_magnitude_threshold']),
+                distanceMetric=self.parameters['distance_metric'],
+                useGpu=self.parameters['use_gpu'], tilingFactor=self.parameters['tiling_factor'],
+                dotProductBackend='sparse' if useFast else 'torch',
+                decodeChunkSize=2048 if useFast else 65536)
+
+        # Calibration normally uses unfiltered registered pixels. Keep the
+        # corrected frames and sample only the small neighborhoods we need
+        # once the spot centroids are known. A different warp or a request
+        # for filtered pixels must use its own image source.
+        prepared = None
+        if (useFast and not needFiltered
+                and stripdecode.supports_preprocess(preprocessTask, chromaticCorrector)):
+            try:
+                prepared = stripdecode.prepare_plane(
+                    preprocessTask, fovIndex, zIndex, chromaticCorrector)
+            except stripdecode.UnsupportedStripInput:
+                pass  # Fall back before matching or writing any pixels.
+        if prepared is not None:
+            t1 = time.perf_counter()
+            (di, pm, npt, d), spatial = stripdecode.decode_plane(
+                preprocessTask, fovIndex, zIndex, chromaticCorrector,
+                None, 256, match, prepared=prepared)
+            t1 += spatial
+            if (not needSamples or prepared.shape[1] != prepared.shape[2]
+                    or preprocessTask.parameters['warp_task'] != self.parameters['warp_task']):
+                prepared = None
+        else:
+            warpedImages = preprocessTask.get_processed_image_set(
+                fovIndex, zIndex=zIndex, chromaticCorrector=chromaticCorrector)
+            t1 = time.perf_counter()
+            di, pm, npt, d = match(warpedImages, slice(None))
+            if not needFiltered:
+                del warpedImages
+
+        t2 = time.perf_counter()
 
         # The refactor inputs and the barcodes, from the fov's crop region
         # (_crop_bounds, the region Decode computes for this codebook) or the
@@ -800,14 +893,15 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
             self._refactors_and_barcodes(decoder, di, pm, npt, d,
                                          int(fovIndex), zIndex, areaThreshold)
 
-        t3 = time.time()
+        del npt
+        t3 = time.perf_counter()
 
         # TODO this saves the barcodes under fragment instead of fov
         # the barcodedb should be made more general
         self.get_barcode_database().write_barcodes(extracted,
                                                    fov=fragmentIndex)
 
-        t4 = time.time()
+        t4 = time.perf_counter()
 
         self.dataSet.save_numpy_analysis_result(
             refactors, 'scale_refactors', self.analysisName,
@@ -819,15 +913,14 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
             barcodesSeen, 'barcode_counts', self.analysisName,
             resultIndex=fragmentIndex)
 
-        if (self.parameters['optimize_chromatic_correction']
-                and self.parameters['chromatic_from_fragments']):
-            # This fragment already holds its (fov, z) images and barcodes, so
-            # measuring here avoids the single-job path re-loading and
-            # re-warping all 24 images per group afterwards.
+        t5 = time.perf_counter()
+        if needSamples:
             ownBarcodes = self.get_barcode_database().get_barcodes(
                 fov=fragmentIndex)
-            if self.parameters['chromatic_on_preprocessed']:
-                chromaticImages = warpedImages      # already in memory, free
+            if needFiltered:
+                chromaticImages = warpedImages
+            elif prepared is not None:
+                chromaticImages = prepared
             else:
                 # the warped raw images, hot pixels replaced as in the
                 # preprocessed ones when the preprocess task does that
@@ -839,6 +932,7 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                 'chromatic_samples', self.analysisName,
                 resultIndex=fragmentIndex)
 
+        t6 = time.perf_counter()
         # save the decoded image from optimize
         if self.parameters['write_decoded_images']:
             imageDescription = self.dataSet.analysis_tiff_description(1, 3)
@@ -850,12 +944,15 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                                    contiguous=True,
                                    metadata=imageDescription)
 
+        end = time.perf_counter()
         print(f'optimize fragment {fragmentIndex} fov {fovIndex} zIndex {zIndex}')
         print(f'time fetching images: {t1-t0}')
         print(f'time decoding images: {t2-t1}')
         print(f'time extracting refactors and barcodes: {t3-t2}')
         print(f'time writing barcodes: {t4-t3}')
-        print(f'total time in optimize{fragmentIndex}: {t4-t0}')
+        print(f'time measuring chromatic corrections: {t6-t5}')
+        print(f'time writing decoded images: {end-t6}')
+        print(f'total time in optimize{fragmentIndex}: {end-started}')
 
     def _get_used_colors(self) -> List[str]:
         return sorted(set(self._get_bit_colors()))
@@ -1512,11 +1609,13 @@ class OptimizeIterationFOV(OptimizeIteration):
         # extract_refactors reads it; without it this class could not run
         decoder.barcodesSeenThreshold = \
             self.parameters['min_barcodes_for_refactoring']
-        # is it smart to put distance threshold in optimize?
+        useFast = self._use_accelerated_matching()
         di, pm, npt, d = decoder.decode_pixels(
             warpedImages,
             scaleFactors,
             backgrounds,
+            dotProductBackend='sparse' if useFast else 'torch',
+            decodeChunkSize=2048 if useFast else 65536,
             lowPassSigma=0,
             tilingOverlap=self.parameters['tiling_overlap'],
             distanceThreshold=self.parameters['distance_threshold'],
@@ -1524,6 +1623,8 @@ class OptimizeIterationFOV(OptimizeIteration):
                 self.parameters['optimize_magnitude_threshold']),
             distanceMetric=self.parameters['distance_metric'])
 
+        if not self.parameters['chromatic_on_preprocessed']:
+            del warpedImages
         # as OptimizeIteration: the crop region or the whole frame
         # (scale_factor_region), recorded per fov
         self._save_crop_record(int(fovIndex))
@@ -1531,8 +1632,7 @@ class OptimizeIterationFOV(OptimizeIteration):
             self._refactors_and_barcodes(decoder, di, pm, npt, d,
                                          int(fovIndex), zIndex, areaThreshold)
 
-        # TODO this saves the barcodes under fragment instead of fov
-        # the barcodedb should be made more general
+        del npt
         self.get_barcode_database().write_barcodes(
             extracted, fov=fragmentIndex)
         self.dataSet.save_numpy_analysis_result(
