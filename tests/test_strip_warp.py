@@ -114,6 +114,94 @@ class StripWarpTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stripdecode._strip_warp.highpass13(kernel, np.empty((17, 31), np.float32), 17, 31)
 
+    def test_camera_orientation_and_translation_tails(self):
+        rng = np.random.default_rng(519)
+        for width in (1, 7, 8, 17, 32, 129, 3200):
+            frame = rng.integers(1, 65536, (19, width), dtype=np.uint16)
+            for pixels in (frame[:, ::-1], frame[::-1, ::-1], frame[:, ::2]):
+                copy = stripdecode._camera_copy(pixels)
+                np.testing.assert_array_equal(copy, pixels)
+                self.assertTrue(copy.flags.c_contiguous)
+                for shift in ((0.03, 0.), (-0.33, 2.93), (-1., -1.), (1.3, -0.07)):
+                    mapping = transform.SimilarityTransform(translation=shift)
+                    expected = transform.warp(pixels, mapping, preserve_range=True)
+                    expected = expected.astype('u2').astype('f4')
+                    plan = stripdecode._Translation(pixels, mapping)
+                    actual = np.vstack([plan.read(0, 6), plan.read(6, 19)])
+                    np.testing.assert_array_equal(actual, expected)
+
+    def test_band_edges_and_short_last_row(self):
+        from types import SimpleNamespace
+        import cv2
+        rng = np.random.default_rng(181)
+        for h, w in ((13, 16), (23, 80), (42, 128), (49, 3200)):
+            source = rng.uniform(0, 65535, (h, w)).astype('f4')
+            source[0, :] = 0
+            source[-1, -1] = 65535
+            hp = source - cv2.GaussianBlur(source, (13, 13), 3, borderType=cv2.BORDER_REPLICATE)
+            for low in (0, 1, 1.5):
+                task = SimpleNamespace(_highPassSigma=3, _lowPassSigma=low,
+                                       _highPassClip=True, _clipStage='lowpass')
+                expected = hp
+                if low:
+                    size = int(2 * np.ceil(2 * low) + 1)
+                    expected = cv2.GaussianBlur(hp, (size, size), low,
+                                                borderType=cv2.BORDER_REPLICATE)
+                expected = np.maximum(expected, 0)
+                for region in ((slice(None), slice(None)), (slice(-2, None), slice(-1, None)),
+                               (slice(0, 1), slice(3, w)), (slice(2, -1), slice(1, -2)),
+                               (slice(None, None, 2), slice(None, None, 3))):
+                    target = np.full((3, *expected[region].shape), -1, dtype='f4')
+                    result = stripdecode._filter_strip(task, source.copy(), region=region,
+                                                        out=target[1])
+                    np.testing.assert_array_equal(result.view('u4'), expected[region].view('u4'))
+                    self.assertTrue(np.all(target[[0, 2]] == -1))
+
+    def test_band_rejects_invalid_output_buffers(self):
+        native = stripdecode._strip_warp
+        if not hasattr(native, 'filter_band'):
+            self.assertFalse(stripdecode._filter_band(None, None, None, None, None))
+            return
+        weights = np.ones(13, dtype='f4')
+        image = np.ones((19, 32), dtype='f4')
+        out = np.zeros((2, 5), dtype='f4')
+        for y, x in ((-1, 0), (0, -1), (18, 0), (0, 28)):
+            with self.assertRaises(ValueError):
+                native.filter_band(weights, image, *image.shape, None, out, y, x, *out.shape)
+        for low, dst in ((weights, out), (None, out[:, :1].copy())):
+            with self.assertRaises(ValueError):
+                native.filter_band(weights, image, *image.shape, low, dst, 0, 0, *out.shape)
+        np.testing.assert_array_equal(out, 0)
+
+    def test_reusable_bands_are_copied_before_next_strip(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        org = SimpleNamespace(get_data_channel_for_bit=lambda bit: bit,
+                              get_data_channel_color=lambda bit: 'ref')
+        book = SimpleNamespace(get_bit_names=lambda: [1, 2])
+        frames = {bit: np.arange(35 * 20, dtype='u2').reshape(35, 20) * bit
+                  for bit in book.get_bit_names()}
+        ds = SimpleNamespace(z_index_to_position=lambda z: z,
+                             get_data_organization=lambda: org,
+                             get_raw_image=lambda bit, fov, z: frames[bit])
+        warp = SimpleNamespace(get_transformation=lambda fov, bit: transform.SimilarityTransform())
+        task = SimpleNamespace(get_codebook=lambda: book, dataSet=ds, warpTask=warp,
+                               _highPassSigma=0, _lowPassSigma=0, _highPassClip=False)
+        sizes = []
+
+        def receive(band, rows):
+            self.assertTrue(band.flags.c_contiguous)
+            sizes.append(band.shape[1])
+            return band, band[0], None
+
+        with patch.object(stripdecode, '_check_preprocess'):
+            result, _ = stripdecode.decode_plane(task, 1, 0, None, (1, 34, 3, 15), 16, receive)
+        expected = np.stack(list(frames.values()))[:, 1:34, 3:15]
+        self.assertEqual(sizes, [16, 16, 1])
+        np.testing.assert_array_equal(result[0], expected)
+        np.testing.assert_array_equal(result[1], expected[0])
+        self.assertIsNone(result[2])
+
     def test_chromatic_affine_matches_stock(self):
         source = np.arange(63, dtype=np.uint16).reshape(7, 9)[:, ::-1] + 75
         mapping = transform.EuclideanTransform(rotation=0.025, translation=(1.2, -0.4))

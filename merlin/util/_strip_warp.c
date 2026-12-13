@@ -34,6 +34,55 @@ KERNEL float finish_pixel(double value, double minimum, double maximum, int inte
     return (float)value;
 }
 
+#ifdef HAVE_WIDE_KERNELS
+#include <immintrin.h>
+
+/* GCC can leave the uint16 truncation loop scalar even when the same
+   interpolation for a floating image is vectorized. Clip in double,
+   truncate as for the camera, and only then convert to float. */
+static WIDE int vertical_camera(const double *upper, const double *lower,
+                                double dy, double minimum, double maximum,
+                                float *dst, int width) {
+    const __m512d top = _mm512_set1_pd(1.0 - dy);
+    const __m512d bottom = _mm512_set1_pd(dy);
+    const __m512d lo = _mm512_set1_pd(minimum);
+    const __m512d hi = _mm512_set1_pd(maximum);
+    int i = 0;
+    for (; i <= width - 8; i += 8) {
+        __m512d v = _mm512_loadu_pd(upper + i);
+        if (dy != 0.0) {
+            v = _mm512_add_pd(_mm512_mul_pd(top, v),
+                              _mm512_mul_pd(bottom, _mm512_loadu_pd(lower + i)));
+        }
+        v = _mm512_min_pd(hi, _mm512_max_pd(lo, v));
+        v = _mm512_min_pd(_mm512_max_pd(v, _mm512_setzero_pd()), _mm512_set1_pd(65535.0));
+        _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm512_cvttpd_epi32(v)));
+    }
+    return i;
+}
+#endif
+
+KERNEL void vertical(const double *upper, const double *lower, int width,
+                     double dy, double minimum, double maximum,
+                     int camera, int wide, float *dst) {
+    int x = 0;
+#ifdef HAVE_WIDE_KERNELS
+    if (wide && camera) {
+        x = vertical_camera(upper, lower, dy, minimum, maximum, dst, width);
+    }
+#endif
+    if (dy == 0.0) {
+        for (; x < width; x++) {
+            dst[x] = finish_pixel(upper[x], minimum, maximum, camera);
+        }
+    } else {
+        for (; x < width; x++) {
+            const double value = (1.0 - dy) * upper[x] + dy * lower[x];
+            dst[x] = finish_pixel(value, minimum, maximum, camera);
+        }
+    }
+}
+
 #define DEFINE_TRANSLATION(NAME, PIXEL, INTEGER_CAMERA) \
 KERNEL void horizontal_##NAME(const PIXEL *row, int width, const int *left, \
                               const int *right, const double *fraction, \
@@ -63,7 +112,7 @@ KERNEL void horizontal_##NAME(const PIXEL *row, int width, const int *left, \
 KERNEL void translate_strip_##NAME(const PIXEL *image, int rows, int width, \
                             const int *left, const int *right, const double *fraction_x, \
                             const int *top, const int *bottom, const double *fraction_y, \
-                            double *scratch, double minimum, double maximum, float *output) { \
+                            double *scratch, double minimum, double maximum, float *output, int wide) { \
     /* Check once for a contiguous interior shared by all translated rows. */ \
     int first = 0; \
     while (first < width && left[first] < 0) first++; \
@@ -90,21 +139,13 @@ KERNEL void translate_strip_##NAME(const PIXEL *image, int rows, int width, \
             upper_index = a; \
         } \
         float *dst = output + (size_t)y * width; \
-        if (fraction_y[y] == 0.0) { \
-            for (int x = 0; x < width; x++) { \
-                dst[x] = finish_pixel(upper[x], minimum, maximum, INTEGER_CAMERA); \
-            } \
-            continue; \
-        } \
-        if (b != lower_index) { \
+        if (fraction_y[y] != 0.0 && b != lower_index) { \
             horizontal_##NAME(b < 0 ? NULL : image + (size_t)b * width, \
                               width, left, right, fraction_x, first, stop, lower); \
             lower_index = b; \
         } \
-        for (int x = 0; x < width; x++) { \
-            const double value = (1.0 - fraction_y[y]) * upper[x] + fraction_y[y] * lower[x]; \
-            dst[x] = finish_pixel(value, minimum, maximum, INTEGER_CAMERA); \
-        } \
+        vertical(upper, lower, width, fraction_y[y], minimum, maximum, \
+                 INTEGER_CAMERA, wide, dst); \
     } \
 }
 
@@ -122,12 +163,33 @@ static double sample(const uint16_t *input, int width, int height, int x, int y)
     return input[(size_t)y * width + x];
 }
 
+#ifdef HAVE_WIDE_KERNELS
+/* Reduce while the interpolated row is still in cache. Every sample is a
+   finite, nonnegative combination of uint16 values or zero padding. */
+static WIDE void row_range(const double *row, int width, double *low, double *high) {
+    __m512d lo = _mm512_set1_pd(*low);
+    __m512d hi = _mm512_set1_pd(*high);
+    int x = 0;
+    for (; x <= width - 8; x += 8) {
+        __m512d values = _mm512_loadu_pd(row + x);
+        lo = _mm512_min_pd(lo, values);
+        hi = _mm512_max_pd(hi, values);
+    }
+    *low = _mm512_reduce_min_pd(lo);
+    *high = _mm512_reduce_max_pd(hi);
+    for (; x < width; x++) {
+        if (row[x] < *low) *low = row[x];
+        if (row[x] > *high) *high = row[x];
+    }
+}
+#endif
+
 #define BLOCK 32
 
 KERNEL void warp_affine_u16(const uint16_t *input, int height, int width,
                      const double *matrix, const double *column_x,
                      const double *column_y, const int32_t *blocks,
-                     double *output, double range[2]) {
+                     double *output, double range[2], int wide) {
     /* Track extrema while each row is still in cache. Bilinear samples of
        uint16 inputs are finite and nonnegative. Parallel accumulators avoid
        a single dependency chain, without changing interpolation arithmetic. */
@@ -189,6 +251,12 @@ KERNEL void warp_affine_u16(const uint16_t *input, int height, int width,
             const double lower = (1.0 - dx) * c + dx * d;
             result[col++] = (1.0 - dy) * upper + dy * lower;
         }
+#ifdef HAVE_WIDE_KERNELS
+        if (wide) {
+            row_range(result, width, lows, highs);
+            continue;
+        }
+#endif
         int i = 0;
         for (; i <= width - 4; i += 4) {
             for (int j = 0; j < 4; j++) {
@@ -254,7 +322,7 @@ static int valid_indices(const int *values, int length, int upper) {
     return 1;
 }
 
-KERNEL PyObject *py_affine_u16(PyObject *self, PyObject *args) {
+KERNEL PyObject *affine(PyObject *args, int wide) {
     int height, width;
     PyObject *objects[6];
     Py_buffer views[6] = {0};
@@ -274,13 +342,17 @@ KERNEL PyObject *py_affine_u16(PyObject *self, PyObject *args) {
     double range[2];
     Py_BEGIN_ALLOW_THREADS
     warp_affine_u16(views[0].buf, height, width, views[1].buf,
-                    views[2].buf, views[3].buf, views[4].buf, views[5].buf, range);
+                    views[2].buf, views[3].buf, views[4].buf, views[5].buf, range, wide);
     Py_END_ALLOW_THREADS
     release_buffers(views, 6);
     return Py_BuildValue("(dd)", range[0], range[1]);
 }
 
-KERNEL PyObject *py_translate_strip(PyObject *self, PyObject *args) {
+static PyObject *py_affine_u16(PyObject *self, PyObject *args) {
+    return affine(args, 0);
+}
+
+KERNEL PyObject *translate(PyObject *args, int wide) {
     int height, width, rows, itemsize;
     double minimum, maximum;
     PyObject *objects[9];
@@ -313,28 +385,79 @@ KERNEL PyObject *py_translate_strip(PyObject *self, PyObject *args) {
     if (itemsize == 2) {
         translate_strip_u16(views[0].buf, rows, width, views[1].buf, views[2].buf,
                             views[3].buf, views[4].buf, views[5].buf, views[6].buf,
-                            views[7].buf, minimum, maximum, views[8].buf);
+                            views[7].buf, minimum, maximum, views[8].buf, wide);
     } else {
         translate_strip_f64(views[0].buf, rows, width, views[1].buf, views[2].buf,
                             views[3].buf, views[4].buf, views[5].buf, views[6].buf,
-                            views[7].buf, minimum, maximum, views[8].buf);
+                            views[7].buf, minimum, maximum, views[8].buf, wide);
     }
     Py_END_ALLOW_THREADS
     release_buffers(views, 9);
     Py_RETURN_NONE;
 }
 
-#ifdef HAVE_WIDE_KERNELS
-/* The 13-tap Gaussian used for sigma=3. Keep the last 13 horizontally
-   filtered rows, then subtract the vertical result from the original row.
-   OpenCV on supported builds accumulates the row from left to right and
-   the symmetric column from the center out. The Python caller checks this
-   rounding convention before using the specialization. */
-#include <immintrin.h>
+static PyObject *py_translate_strip(PyObject *self, PyObject *args) {
+    return translate(args, 0);
+}
 
-static WIDE void highpass13(float *image, int height, int width,
-                            const float *weights, float *scratch) {
+#ifdef HAVE_WIDE_KERNELS
+/* The 13-tap Gaussian used for sigma=3. Store 13 horizontal rows and,
+   for a final sigma=1 low-pass, five horizontal residual rows. Match
+   the installed OpenCV accumulation order (checked by the caller). */
+typedef struct {
+    float *data;
+    int start, column, rows, cols;
+    const float *low;
+} BandOutput;
+
+static WIDE inline __m512 rectify(__m512 value) {
+    /* As in numpy.maximum(value, 0), keep NaNs and replace -0 with +0. */
+    const __m512 zero = _mm512_setzero_ps();
+    return _mm512_mask_mov_ps(value, _mm512_cmp_ps_mask(value, zero, _CMP_LE_OQ), zero);
+}
+
+static WIDE void horizontal5(const float *src, float *row, int width, const float *k) {
+    for (int x = 0; x < width; x += 16) {
+        __m512 near_pair = _mm512_add_ps(_mm512_loadu_ps(src + x - 1),
+                                         _mm512_loadu_ps(src + x + 1));
+        __m512 far_pair = _mm512_add_ps(_mm512_loadu_ps(src + x - 2),
+                                        _mm512_loadu_ps(src + x + 2));
+        __m512 sum = _mm512_mul_ps(near_pair, _mm512_set1_ps(k[1]));
+        sum = _mm512_fmadd_ps(_mm512_loadu_ps(src + x), _mm512_set1_ps(k[2]), sum);
+        _mm512_storeu_ps(row + x, _mm512_fmadd_ps(far_pair, _mm512_set1_ps(k[0]), sum));
+    }
+}
+
+static WIDE void vertical5(const float *ring, int y, int height, int width,
+                           const BandOutput *out) {
+    const float *rows[5];
+    const float *k = out->low;
+    for (int j = 0; j < 5; j++) {
+        int r = y + j - 2;
+        if (r < 0) r = 0;
+        if (r >= height) r = height - 1;
+        rows[j] = ring + (size_t)(r % 5) * width + out->column;
+    }
+    float *dst = out->data + (size_t)(y - out->start) * out->cols;
+    for (int x = 0; x < out->cols; x += 16) {
+        int left = out->cols - x;
+        __mmask16 active = left >= 16 ? 0xffff : (1u << left) - 1;
+        __m512 sum = _mm512_mul_ps(_mm512_maskz_loadu_ps(active, rows[2] + x),
+                                    _mm512_set1_ps(k[2]));
+        for (int j = 1; j <= 2; j++) {
+            __m512 pair = _mm512_add_ps(_mm512_maskz_loadu_ps(active, rows[2 - j] + x),
+                                        _mm512_maskz_loadu_ps(active, rows[2 + j] + x));
+            sum = _mm512_fmadd_ps(pair, _mm512_set1_ps(k[2 + j]), sum);
+        }
+        _mm512_mask_storeu_ps(dst + x, active, rectify(sum));
+    }
+}
+
+static WIDE void highpass13(float *image, int height, int width, const float *weights,
+                            float *scratch, const BandOutput *out) {
     float *padded = scratch + (size_t)13 * width + 16;
+    float *ring = padded + width + 16;
+    const int blur = out->low != NULL;
     for (int y = -6; y < height; y++) {
         int next = y + 6;
         if (next < height) {
@@ -345,7 +468,25 @@ static WIDE void highpass13(float *image, int height, int width,
                 padded[width - 1 + j] = source[width - 1];
             }
             memcpy(padded, source, width * sizeof(float));
-            for (int x = 0; x < width; x += 16) {
+            int x = 0;
+            /* Independent accumulators retain left-to-right rounding at
+               each pixel while the CPU works on four vectors at a time. */
+            for (; x <= width - 64; x += 64) {
+                __m512 a = _mm512_setzero_ps(), b = a, c = a, d = a;
+                for (int j = 0; j < 13; j++) {
+                    const float *p = padded + x + j - 6;
+                    const __m512 k = _mm512_set1_ps(weights[j]);
+                    a = _mm512_fmadd_ps(_mm512_loadu_ps(p), k, a);
+                    b = _mm512_fmadd_ps(_mm512_loadu_ps(p + 16), k, b);
+                    c = _mm512_fmadd_ps(_mm512_loadu_ps(p + 32), k, c);
+                    d = _mm512_fmadd_ps(_mm512_loadu_ps(p + 48), k, d);
+                }
+                _mm512_storeu_ps(row + x, a);
+                _mm512_storeu_ps(row + x + 16, b);
+                _mm512_storeu_ps(row + x + 32, c);
+                _mm512_storeu_ps(row + x + 48, d);
+            }
+            for (; x < width; x += 16) {
                 __m512 sum = _mm512_setzero_ps();
                 for (int j = 0; j < 13; j++) {
                     sum = _mm512_fmadd_ps(_mm512_loadu_ps(padded + x + j - 6),
@@ -355,6 +496,8 @@ static WIDE void highpass13(float *image, int height, int width,
             }
         }
         if (y < 0) continue;
+        const int emit = y >= out->start && y < out->start + out->rows;
+        if (out->data && !blur && !emit) continue;
         const float *rows[13];
         for (int j = 0; j < 13; j++) {
             int r = y + j - 6;
@@ -362,7 +505,12 @@ static WIDE void highpass13(float *image, int height, int width,
             if (r >= height) r = height - 1;
             rows[j] = scratch + (size_t)(r % 13) * width;
         }
-        float *dst = image + (size_t)y * width;
+        float *source = image + (size_t)y * width;
+        float *dst = source;
+        if (out->data) {
+            dst = blur || out->cols != width ? padded :
+                  out->data + (size_t)(y - out->start) * width;
+        }
         for (int x = 0; x < width; x += 16) {
             __m512 sum = _mm512_mul_ps(_mm512_loadu_ps(rows[6] + x),
                                         _mm512_set1_ps(weights[6]));
@@ -371,45 +519,90 @@ static WIDE void highpass13(float *image, int height, int width,
                                             _mm512_loadu_ps(rows[6 + j] + x));
                 sum = _mm512_fmadd_ps(pair, _mm512_set1_ps(weights[6 + j]), sum);
             }
-            _mm512_storeu_ps(dst + x, _mm512_sub_ps(_mm512_loadu_ps(dst + x), sum));
+            __m512 v = _mm512_sub_ps(_mm512_loadu_ps(source + x), sum);
+            if (out->data && !blur) v = rectify(v);
+            _mm512_storeu_ps(dst + x, v);
+        }
+        if (blur) {
+            padded[-2] = padded[-1] = padded[0];
+            padded[width + 1] = padded[width] = padded[width - 1];
+            horizontal5(padded, ring + (size_t)(y % 5) * width, width, out->low);
+            if (y - 2 >= out->start && y - 2 < out->start + out->rows)
+                vertical5(ring, y - 2, height, width, out);
+        } else if (out->data && out->cols != width) {
+            memcpy(out->data + (size_t)(y - out->start) * out->cols,
+                   padded + out->column, out->cols * sizeof(float));
+        }
+    }
+    if (blur) {
+        for (int y = height - 2; y < height; y++) {
+            if (y >= out->start && y < out->start + out->rows)
+                vertical5(ring, y, height, width, out);
         }
     }
 }
 
-static PyObject *py_highpass13(PyObject *self, PyObject *args) {
+static PyObject *filter_rows(PyObject *args, int band) {
     int height, width;
-    PyObject *objects[2];
-    Py_buffer views[2] = {0};
-    if (!PyArg_ParseTuple(args, "OOii", &objects[0], &objects[1], &height, &width)
-        || !valid_shape(height, width)) return NULL;
-    if (width % 16 || width > INT_MAX - 16 || height > INT_MAX - 6) {
+    PyObject *objects[4] = {NULL};
+    Py_buffer views[4] = {0};
+    BandOutput out = {0};
+    if (band) {
+        if (!PyArg_ParseTuple(args, "OOiiOOiiii", &objects[0], &objects[1], &height, &width,
+                              &objects[2], &objects[3], &out.start, &out.column,
+                              &out.rows, &out.cols)) return NULL;
+    } else if (!PyArg_ParseTuple(args, "OOii", &objects[0], &objects[1], &height, &width)) {
+        return NULL;
+    }
+    if (!valid_shape(height, width)) return NULL;
+    if (width % 16 || width > INT_MAX - 16 || height > INT_MAX - 6 ||
+        (band && (height < 13 || out.start < 0 || out.column < 0 ||
+                  out.rows <= 0 || out.cols <= 0 || out.start > height - out.rows ||
+                  out.column > width - out.cols))) {
         PyErr_SetString(PyExc_ValueError, "Unsupported highpass dimensions");
         return NULL;
     }
-    const Py_ssize_t lengths[] = {13 * 4, 4 * (Py_ssize_t)height * width};
-    if (!acquire_buffers(objects, views, lengths, 2, 1)) {
-        release_buffers(views, 2);
+    const int blur = band && objects[2] != Py_None;
+    /* Only the last buffer is writable. Omit the optional 5-tap
+       kernel when emitting a band without a low-pass filter. */
+    const int dest = band ? (blur ? 3 : 2) : 1;
+    const Py_ssize_t bytes = 4 * (Py_ssize_t)out.rows * out.cols;
+    if (band && !blur) objects[2] = objects[3];
+    const Py_ssize_t lengths[] = {13 * 4, 4 * (Py_ssize_t)height * width,
+                                  blur ? 5 * 4 : bytes, bytes};
+    if (!acquire_buffers(objects, views, lengths, dest + 1, dest)) {
+        release_buffers(views, 4);
         return NULL;
     }
-    float *scratch = PyMem_Malloc(((size_t)14 * width + 32) * sizeof(float));
+    out.low = blur ? views[2].buf : NULL;
+    out.data = band ? views[dest].buf : NULL;
+    float *scratch = PyMem_Malloc(((size_t)(blur ? 19 : 14) * width + 32) * sizeof(float));
     if (!scratch) {
-        release_buffers(views, 2);
+        release_buffers(views, 4);
         return PyErr_NoMemory();
     }
     Py_BEGIN_ALLOW_THREADS
-    highpass13(views[1].buf, height, width, views[0].buf, scratch);
+    highpass13(views[1].buf, height, width, views[0].buf, scratch, &out);
     Py_END_ALLOW_THREADS
     PyMem_Free(scratch);
-    release_buffers(views, 2);
+    release_buffers(views, 4);
     Py_RETURN_NONE;
 }
 
+static PyObject *py_highpass13(PyObject *self, PyObject *args) {
+    return filter_rows(args, 0);
+}
+
+static PyObject *py_filter_band(PyObject *self, PyObject *args) {
+    return filter_rows(args, 1);
+}
+
 static WIDE PyObject *wide_affine(PyObject *self, PyObject *args) {
-    return py_affine_u16(self, args);
+    return affine(args, 1);
 }
 
 static WIDE PyObject *wide_translate(PyObject *self, PyObject *args) {
-    return py_translate_strip(self, args);
+    return translate(args, 1);
 }
 #endif
 
@@ -423,6 +616,7 @@ static PyMethodDef methods[] = {
 static PyMethodDef wide_methods[] = {
     {"affine_u16", wide_affine, METH_VARARGS, "Resample a uint16 image."},
     {"translate_strip", wide_translate, METH_VARARGS, "Translate a strip."},
+    {"filter_band", py_filter_band, METH_VARARGS, "Filter into the cropped decoder band."},
     {"highpass13", py_highpass13, METH_VARARGS, "Subtract a separable 13-tap blur in place."},
     {NULL, NULL, 0, NULL}
 };

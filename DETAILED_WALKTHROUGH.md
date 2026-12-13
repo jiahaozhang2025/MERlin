@@ -140,8 +140,21 @@ against OpenCV on a test strip checks the accumulation order once per cached
 width. The ordinary OpenCV filter remains in use if the check fails, if
 OpenCV optimizations are disabled, if the width is not a multiple of 16,
 if fewer than 13 rows are available, or if the CPU lacks these instructions.
-The final clipping step can write directly into the cropped decoder input.
-These optimizations require no change to the analysis parameters.
+
+For a horizontally flipped uint16 camera frame, a contiguous reversal
+prepares the source for interpolation. On supported AVX-512 CPUs the
+affine warp reduces each row's extrema in parallel. The translation
+clips groups of eight camera samples in double precision and truncates
+them before conversion to float32.
+
+With clipping enabled at `clip_stage: lowpass` and `lowpass_sigma` set
+to 0 or 1, the native 13-tap path can write clipped pixels directly into
+the cropped decoder band. For sigma 1 it keeps five rows of the second
+Gaussian in another circular buffer. A separate bitwise check against
+OpenCV guards the rounding order for this filter. Other settings retain
+the existing filter sequence. Decode reuses the band allocation after
+copying each strip's results into the plane. These optimizations require
+no new analysis parameters.
 
 **`softmax`, `softmax_dot_product`, `softmax_temperature`**. Besides the best
 codeword, these modes compute a softmax over the dot products, which gives each

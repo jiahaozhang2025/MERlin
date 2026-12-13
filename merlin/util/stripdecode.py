@@ -55,6 +55,13 @@ def _affine_blocks(height, width, xx, xy, tx, yx, yy, ty):
     return blocks
 
 
+def _camera_copy(image):
+    """Use a vectorized reversal when the camera flipped a contiguous frame."""
+    if image.dtype == np.uint16 and image.strides == (image.shape[1] * 2, -2):
+        return cv2.flip(image[:, ::-1], 1)
+    return np.ascontiguousarray(image)
+
+
 def _chromatic_frame(image, color, correction):
     if correction is None or type(correction) is aberration.IdentityChromaticCorrector:
         return image, None
@@ -67,7 +74,7 @@ def _chromatic_frame(image, color, correction):
             or not np.isfinite(matrix[:2]).all()
             or np.max(np.abs(matrix[:2])) * (sum(image.shape) + 1) >= 1e8):
         return correction.transform_image(image, color), None
-    source = np.ascontiguousarray(image)
+    source = _camera_copy(image)
     height, width = source.shape
     coefficients = np.ascontiguousarray(matrix[:2], dtype=np.float64)
     col_x, col_y = _column_terms(width, coefficients[0, 0], coefficients[1, 0])
@@ -96,7 +103,7 @@ class _Translation:
             raise ValueError("Row-strip decoding needs a pure round translation")
         if image.ndim != 2 or image.dtype not in (np.dtype("uint16"), np.dtype("float64")):
             raise ValueError("Row-strip decoding needs uint16 or float64 2D readouts")
-        self.image = np.ascontiguousarray(image)
+        self.image = _camera_copy(image)
         self.height, self.width = image.shape
         dx, dy = matrix[:2, 2]
         self.identity = dx == 0 and dy == 0
@@ -169,6 +176,41 @@ def _highpass13_weights(width, optimized):
     return None
 
 
+@lru_cache(maxsize=4)
+def _lowpass5_weights(width):
+    """Check the build's rounding for both passes of the 5-tap filter."""
+    weights = cv2.getGaussianKernel(5, 1, cv2.CV_32F)
+    high = cv2.getGaussianKernel(13, 3, cv2.CV_32F)
+    trial = np.random.default_rng(42).uniform(0, 65535, (33, width)).astype(np.float32)
+    residual = trial - cv2.GaussianBlur(trial, (13, 13), 3, borderType=cv2.BORDER_REPLICATE)
+    expected = cv2.GaussianBlur(residual, (5, 5), 1, borderType=cv2.BORDER_REPLICATE)
+    np.maximum(expected, 0, out=expected)
+    actual = np.empty_like(trial)
+    _strip_warp.filter_band(high, trial, *trial.shape, weights, actual, 0, 0, *actual.shape)
+    if np.array_equal(actual.view(np.uint32), expected.view(np.uint32)):
+        return weights
+    return None
+
+
+def _filter_band(task, image, weights, region, out):
+    """Try to emit a clipped band directly from the native Gaussian rows."""
+    if (not hasattr(_strip_warp, "filter_band") or not task._highPassClip
+            or task._clipStage != "lowpass" or task._lowPassSigma not in (0, 1, None)
+            or out is None or out.dtype != np.float32 or not out.flags.c_contiguous
+            or not isinstance(region, tuple) or len(region) != 2
+            or not all(isinstance(s, slice) and s.step in (None, 1) for s in region)
+            or image[region].shape != out.shape or not out.size):
+        return False
+    low = None
+    if task._lowPassSigma:
+        low = _lowpass5_weights(image.shape[1])
+        if low is None:
+            return False
+    y, x = (s.indices(n)[0] for s, n in zip(region, image.shape))
+    _strip_warp.filter_band(weights, image, *image.shape, low, out, y, x, *out.shape)
+    return True
+
+
 def _filter_strip(task, image, *, region=None, out=None):
     """Apply only the local stages allowed by _check_preprocess.
 
@@ -180,6 +222,8 @@ def _filter_strip(task, image, *, region=None, out=None):
         weights = (_highpass13_weights(image.shape[1], cv2.useOptimized())
                    if sigma == 3 and image.shape[0] >= 13 else None)
         if weights is not None:
+            if _filter_band(task, image, weights, region, out):
+                return out
             _strip_warp.highpass13(weights, image, *image.shape)
         else:
             size = int(2 * np.ceil(2 * sigma) + 1)
@@ -206,7 +250,8 @@ def _filter_strip(task, image, *, region=None, out=None):
 def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader=None):
     """Decode through row bands and return whole-plane arrays and preprocessing time.
 
-    The callback takes the band stack and its slice in output coordinates.
+    The callback receives a reusable band and its slice in output coordinates.
+    Its returned arrays are copied into the plane before reusing the band.
     """
     started = perf_counter()
     _check_preprocess(task, correction)
@@ -230,13 +275,16 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
     halo = sum(int(np.ceil(2 * (sigma or 0))) for sigma in (task._highPassSigma, task._lowPassSigma))
     processing_seconds = perf_counter() - started
     plane = None
+    # A flat allocation keeps even the shorter final band contiguous.
+    buffer = np.empty(len(channels) * min(height, rows) * cols, dtype=np.float32)
     for row in range(0, rows, height):
         started = perf_counter()
         stop = min(rows, row + height)
         first = max(0, r0 + row - halo)
         last = min(image_height, r0 + stop + halo)
         inner = slice(r0 + row - first, r0 + stop - first)
-        band = np.empty((len(channels), stop - row, cols), dtype=np.float32)
+        band = buffer[:len(channels) * (stop - row) * cols].reshape(
+            len(channels), stop - row, cols)
         region = (inner, slice(c0, c1))
         for index, plan in enumerate(plans):
             aligned = plan.read(first, last)
