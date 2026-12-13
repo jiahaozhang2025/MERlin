@@ -1,0 +1,157 @@
+"""Compatibility tests for the optional batched barcode table writer."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+from pandas.testing import assert_frame_equal
+
+from merlin.util import barcodedb
+
+
+class _DataSet:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+
+    def get_codebook(self):
+        return SimpleNamespace(get_bit_count=lambda: 22)
+
+    def open_pandas_hdfstore(self, mode, name, task, fov, subdir, **kwargs):
+        return pd.HDFStore(self.folder / f'{fov}.h5', mode, **kwargs)
+
+
+def _plane(z=0, traces=False, size=17931):
+    rows = np.arange(size, dtype=np.int32)
+    values = np.random.default_rng(z).normal(size=size)
+    data = dict(barcode_id=rows % 347, fov=rows * 0 + 5,
+                area=(rows % 11 + 1).astype(np.int16), cell_index=rows * 0 - 1,
+                mean_intensity=values, max_intensity=values + 1,
+                x=values.astype('f4'), y=values.astype('f4'),
+                z=np.full(size, z, dtype='f4'), global_x=values * 100,
+                global_y=values * 200, global_z=values + z,
+                min_distance=values / 2, mean_distance=values / 3,
+                unique_id=rows + z * size)
+    if traces:
+        for i in range(22):
+            data[f'intensity_{i}'] = (values + i).astype('f4')
+    return pd.DataFrame(data)
+
+
+class BarcodeWriteTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def db(self, folder, **settings):
+        dest = self.root / folder
+        dest.mkdir(exist_ok=True)
+        return barcodedb.PyTablesBarcodeDB(
+            _DataSet(dest), SimpleNamespace(parameters=settings))
+
+    def check_readers(self):
+        ref = self.db('ref')
+        test = self.db('test')
+        for cols in (None, ['global_z', 'barcode_id', 'unique_id']):
+            assert_frame_equal(ref.get_barcodes(5, cols),
+                               test.get_barcodes(5, cols), check_exact=True)
+        assert_frame_equal(ref.get_filtered_barcodes(3, .2, .8, fov=5),
+                           test.get_filtered_barcodes(3, .2, .8, fov=5),
+                           check_exact=True)
+
+    def test_two_planes(self):
+        for traces in (False, True):
+            with self.subTest(traces=traces):
+                ref = self.db('ref')
+                test = self.db('test', barcode_write_backend='batched')
+                for z in (0, 1):
+                    data = _plane(z, traces)
+                    # Include duplicated labels across planes and gaps within a plane.
+                    data.index = pd.Index(np.arange(len(data), dtype='i8') * 3,
+                                          name='spot')
+                    data.loc[30000, 'max_intensity'] = np.nan
+                    original = data.copy()
+                    ref.write_barcodes(data, 5)
+                    with patch.object(barcodedb, '_record_layout',
+                                      wraps=barcodedb._record_layout) as layout:
+                        test.write_barcodes(data, 5)
+                        layout.assert_called_once()
+                    assert_frame_equal(original, data, check_exact=True)
+                self.check_readers()
+                for folder in ('ref', 'test'):
+                    path = self.root / folder / '5.h5'
+                    with pd.HDFStore(path, 'r') as store:
+                        table = store.get_storer('barcodes').table
+                        self.assertEqual(table.cols.index.is_indexed, folder == 'ref')
+                        self.assertEqual(table.filters.complib, 'blosc:lz4')
+                        self.assertEqual(table.filters.complevel, 5)
+                        frame = store['barcodes']
+                        self.assertEqual('intensity_21' in frame, traces)
+                        assert_frame_equal(store.select('barcodes', where='index > 48000'),
+                                           frame[frame.index > 48000], check_exact=True)
+                    path.unlink()
+
+    def test_resume_in_both_directions(self):
+        for z in (0, 1):
+            data = _plane(z)
+            self.db('ref').write_barcodes(data, 5)
+            backend = 'pandas' if z == 0 else 'batched'
+            self.db('test', barcode_write_backend=backend).write_barcodes(data, 5)
+            other = 'batched' if z == 0 else 'pandas'
+            self.db('reverse', barcode_write_backend=other).write_barcodes(data, 5)
+        self.check_readers()
+        expected = self.db('ref').get_barcodes(5)
+        for folder in ('test', 'reverse'):
+            with pd.HDFStore(self.root / folder / '5.h5', 'r') as store:
+                self.assertTrue(store.get_storer('barcodes').table.cols.index.is_indexed)
+                assert_frame_equal(store['barcodes'], expected, check_exact=True)
+                assert_frame_equal(store.select('barcodes', where='index >= 15000'),
+                                   expected[expected.index >= 15000], check_exact=True)
+
+    def test_unknown_layout_only_retries_unwritten_rows(self):
+        data = _plane().drop(columns=['global_x'])
+        self.db('ref').write_barcodes(data, 5)
+        with patch.object(barcodedb, '_record_layout', return_value=None) as layout:
+            self.db('test', barcode_write_backend='batched').write_barcodes(data, 5)
+            layout.assert_called_once()
+        self.assertNotIn('global_x', data)
+        self.check_readers()
+
+    def test_string_column_uses_pandas(self):
+        data = _plane()
+        data['source'] = ['a'] * (len(data) - 1) + ['a much longer label']
+        self.db('ref').write_barcodes(data, 5)
+        with patch.object(barcodedb, '_append_batched') as append:
+            self.db('test', barcode_write_backend='batched').write_barcodes(data, 5)
+            append.assert_not_called()
+        self.check_readers()
+
+    def test_bad_integer_conversion_leaves_no_partial_rows(self):
+        writer = self.db('test', barcode_write_backend='batched')
+        data = _plane()
+        writer.write_barcodes(data.iloc[:3], 5)
+        before = writer.get_barcodes(5)
+        data['area'] = data.area.astype(float)
+        data.loc[len(data)-1, 'area'] = np.nan
+        with self.assertRaises(ValueError):
+            writer.write_barcodes(data, 5)
+        assert_frame_equal(before, writer.get_barcodes(5), check_exact=True)
+
+    def test_empty_and_small_multifov(self):
+        data = _plane(size=37)
+        data.loc[::2, 'fov'] = 6
+        writer = self.db('test', barcode_write_backend='batched', barcode_complevel=0)
+        writer.write_barcodes(data.iloc[:0], 5)
+        self.assertFalse((self.root / 'test' / '5.h5').exists())
+        writer.write_barcodes(data)
+        for fov in (5, 6):
+            self.assertTrue(writer.get_barcodes(fov).index.equals(data[data.fov == fov].index))
+            with pd.HDFStore(self.root / 'test' / f'{fov}.h5', 'r') as store:
+                self.assertEqual(store.get_storer('barcodes').table.filters.complevel, 0)
+
+    def test_unknown_backend(self):
+        with self.assertRaisesRegex(ValueError, 'barcode_write_backend'):
+            self.db('test', barcode_write_backend='invalid').write_barcodes(_plane(), 5)

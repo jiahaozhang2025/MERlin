@@ -92,6 +92,23 @@ The retrieval timer includes waiting for the next image and spatial
 preprocessing. Background reads overlap with other stages, so adding their
 individual durations to the wall time would double count that work.
 
+**`barcode_write_backend: batched`** (optional, default `pandas`). For
+large numeric barcode tables, this option uses pandas to create or check
+the HDF5 schema with the first 4,096 rows. It packs the remaining rows in
+batches of 8,192 using the column order and types in the actual table.
+This avoids making extra copies of an entire plane. The usual compression
+settings and `extract_intensity_traces` still apply. Unsupported column or
+index types use pandas. If the table layout is unfamiliar, pandas writes
+only the remaining rows.
+
+Row labels, including repeated labels across planes, are stored as usual.
+The batched path skips creating the auxiliary PyTables search index for
+new tables. MERlin reads entire tables or selected columns without this
+index. Keep the default if downstream tools frequently query specific
+labels with predicates such as `where="index == 200000"`. Those queries
+can scan the whole table without an index. Existing indexed tables retain
+their index when the batched writer appends rows.
+
 **`decode_row_strip_height: 256`** (optional). After chromatic correction,
 Decode applies round translation and local filters one row strip at a time,
 then feeds each strip to the selected CPU dot-product decoder. Strip boundaries

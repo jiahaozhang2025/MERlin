@@ -177,6 +177,86 @@ class BarcodeDB:
         return self.get_barcodes(columnList=['mean_distance'])['mean_distance']
 
 
+def _numeric_barcodes(frame, types):
+    """Only stream dense numeric columns with the usual integer row labels."""
+    if (frame.index.dtype != np.int64 or not frame.columns.is_unique
+            or isinstance(frame.columns, pandas.MultiIndex)):
+        return False
+    for name, dtype in frame.dtypes.items():
+        if (not isinstance(name, str) or not isinstance(dtype, np.dtype)
+                or dtype.kind not in 'iuf'):
+            return False
+        # Let pandas validate potentially missing or non-finite integer
+        # values before appending any rows.
+        if dtype.kind == 'f' and np.dtype(types.get(name, dtype)).kind in 'iu':
+            return False
+    return True
+
+
+def _record_layout(table, frame, types):
+    """Match actual HDF5 block names and column order, including on resume."""
+    dtype = table.dtype
+    if 'index' not in dtype.names or dtype['index'] != np.int64:
+        return None
+    groups = []
+    seen = []
+    for field in dtype.names:
+        if field == 'index':
+            continue
+        names = getattr(table.attrs, field + '_kind', None)
+        if (not field.startswith('values_block_') or not isinstance(names, (list, tuple))
+                or dtype[field].shape != (len(names),)):
+            return None
+        storage = dtype[field].base
+        for name in names:
+            if name not in frame or storage != types.get(name, frame[name].dtype):
+                return None
+        seen.extend(names)
+        groups.append((field, names, storage))
+    if len(seen) != len(frame.columns) or set(seen) != set(frame.columns):
+        return None
+    return groups
+
+
+def _append_batched(store, frame, types):
+    """Write ordinary pandas table records using bounded packing buffers."""
+    # Pandas creates or checks the schema and stores the original index
+    # values. index=False skips building an auxiliary search index on new
+    # tables. No existing PyTables index is removed.
+    first = min(4096, len(frame))
+    store.append('barcodes', frame.iloc[:first].astype(types),
+                 format='table', index=False, expectedrows=len(frame))
+    if first == len(frame):
+        return
+
+    table = store.get_storer('barcodes').table
+    layout = _record_layout(table, frame, types)
+    if layout is None:
+        # A pandas version or user table may use a different layout. Only
+        # append the remaining rows. Never retry a partially failed write.
+        store.append('barcodes', frame.iloc[first:].astype(types),
+                     format='table', index=False)
+        return
+
+    block = 8192
+    records = np.empty(block, dtype=table.dtype)
+    columns = [(field, [frame[name].to_numpy(copy=False) for name in names],
+                np.empty((len(names), block), dtype=dtype))
+               for field, names, dtype in layout]
+    for start in range(first, len(frame), block):
+        stop = min(start + block, len(frame))
+        batch = records[:stop - start]
+        batch['index'] = frame.index[start:stop].to_numpy(copy=False)
+        for field, sources, scratch in columns:
+            # Convert contiguous slices, then transpose one small block
+            # into the interleaved PyTables rows.
+            for row, source in zip(scratch, sources):
+                row[:len(batch)] = source[start:stop]
+            batch[field] = scratch[:, :len(batch)].T
+        table.append(batch)
+    table.flush()
+
+
 class PyTablesBarcodeDB(BarcodeDB):
 
     def __init__(self, dataSet: dataset.DataSet, analysisTask):
@@ -263,11 +343,11 @@ class PyTablesBarcodeDB(BarcodeDB):
             # branch is wrong as written.
             return
 
-        # Compressed by default. zlib matches blosc:zstd-5 on size but reads
-        # several times slower, so zstd is the only one worth defaulting to.
-        # Compression applies to newly created tables only, so a
-        # task directory may hold a mix; reads do not care.
+        # Compression settings only affect newly created tables.
         parameters = getattr(self._analysisTask, 'parameters', None) or {}
+        backend = parameters.get('barcode_write_backend', 'pandas')
+        if backend not in ('pandas', 'batched'):
+            raise ValueError('barcode_write_backend must be pandas or batched')
 
         with self._dataSet.open_pandas_hdfstore(
                 'a', 'barcode_data', self._analysisTask, fov, 'barcodes',
@@ -275,7 +355,6 @@ class PyTablesBarcodeDB(BarcodeDB):
                 complevel=int(parameters.get('barcode_complevel', 5) or 0)
         ) as pandasHDF:
             tablesType = self._get_bc_column_types()
-            barcodeInformation = barcodeInformation.copy()
             # Fill only columns the writer genuinely forgot. An absent
             # intensity_* block means the decode ran with
             # extract_intensity_traces false, and materialising it as NaN costs
@@ -288,6 +367,8 @@ class PyTablesBarcodeDB(BarcodeDB):
                 if column not in barcodeInformation.columns
                 and not column.startswith('intensity_')
             ]
+            if missingColumns or backend == 'pandas':
+                barcodeInformation = barcodeInformation.copy()
             for column in missingColumns:
                 barcodeInformation[column] = np.nan
 
@@ -295,7 +376,10 @@ class PyTablesBarcodeDB(BarcodeDB):
                            in tablesType.items()
                            if column in barcodeInformation.columns}
 
-            pandasHDF.append(
-                'barcodes',
-                barcodeInformation.astype(presentType),
-                format='table')
+            if backend == 'batched' and _numeric_barcodes(barcodeInformation, presentType):
+                _append_batched(pandasHDF, barcodeInformation, presentType)
+            else:
+                pandasHDF.append(
+                    'barcodes',
+                    barcodeInformation.astype(presentType),
+                    format='table')
