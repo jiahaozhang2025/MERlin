@@ -1,19 +1,20 @@
-# MOp MERFISH example
+# Standard MERFISH analysis
 
-[mop.json](mop.json) takes a primary motor cortex (MOp) acquisition from
+[standard.json](standard.json) takes a MERFISH acquisition from
 fiducial registration to a table of filtered barcodes for each field of
 view (FOV). It ends at `Filter05`. Segmentation and cell assignment are
 separate analyses.
 
-The reference acquisition has 12 fields, seven z planes, 3,200 × 3,200
-pixels and 22 readouts. Its codebook has 242 coding and 10 blank words.
-It uses per-round 2D translations and chromatic correction. Use the
+Use this example when per-round 2D translations and chromatic correction
+are appropriate. MERlin reads field and z counts from your dataset and
+readout names from your codebook. Choose the crop width, filter scales,
+area thresholds and distance thresholds for your acquisition. Use the
 [confocal example](confocal.md) for a workflow with depth-dependent
 registration and cell assignment.
 
 ## Generate the workflow
 
-Copy `mop.json` into the `analysis` subdirectory of your MERlin
+Copy `standard.json` into the `analysis` subdirectory of your MERlin
 `PARAMETERS_HOME`. Supply the dataset's own data organization, microscope
 parameters, codebook and stage positions in the corresponding
 `dataorganization`, `microscope`, `codebooks` and `positions` directories.
@@ -21,17 +22,14 @@ Use a fresh analysis directory. Replace the file names and dataset name
 in the command below.
 
 ```bash
-merlin mop_sample --generate-only \
-  -a mop.json -o data_organization.csv -m microscope.json \
+merlin sample_name --generate-only \
+  -a standard.json -o data_organization.csv -m microscope.json \
   -c codebook.csv -p positions.csv
 ```
 
-Workflow generation was checked with two acquisition-specific data
-organizations from the same sample. Each produced seven top-level tasks
-and ten saved Optimize iterations. Check the readout names, frame indexes,
+Check the readout names, frame indexes,
 fiducial frames, z order, camera orientation, pixel size and stage positions
-before running. To execute the
-generated workflow with Snakemake, run the same command without
+before running. To execute the generated workflow with Snakemake, run the same command without
 `--generate-only` and add `-n` with your available core count. See the
 [installation instructions](../../README.md#installation) for dependencies.
 
@@ -62,8 +60,7 @@ transferring these settings to a different experiment.
 ## Resource and output choices
 
 The example starts with one Optimize worker and one z plane at a time
-in Decode. The reference run used 12 Optimize workers and four simultaneous
-Decode planes. Increase `num_workers` on the `Optimize` task after measuring the
+in Decode. Increase `num_workers` on the `Optimize` task after measuring the
 memory needed by one worker. Iterations depend on one another, so the
 workers parallelize fragments within an iteration. A full-resolution
 Optimize fragment can exceed 4 GiB even with one worker.
@@ -72,5 +69,4 @@ The [accelerated Decode defaults](../../DETAILED_WALKTHROUGH.md#decode)
 select compatible strip processing and DAX read-ahead automatically.
 The example keeps sampled diagnostic images for preprocessing, decoding
 and filtering. It skips intermediate Optimize TIFFs and starts each
-Decode fragment fresh. The original acquisition saved those intermediate
-TIFFs and enabled resumable decoding.
+Decode fragment fresh.

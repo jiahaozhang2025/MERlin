@@ -1,8 +1,8 @@
 {
   "_comment": [
-    "MOp MERFISH example for a seven-plane acquisition with 2D fiducial translations.",
+    "Standard MERFISH workflow with 2D fiducial registration and adaptive filtering across all z planes.",
     "Use the acquisition's own data organization, microscope calibration, positions and codebook.",
-    "The Optimize loop runs one worker by default. See mop.md for the reference settings and resource notes."
+    "See standard.md for the acquisition-specific settings and worker memory requirements."
   ],
   "analysis_tasks": [
     {

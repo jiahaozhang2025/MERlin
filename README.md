@@ -37,9 +37,9 @@ for why each major change was made. The 3D registration of thick samples
 with MERlin. Example analysis files are in
 [docs/analysis](docs/analysis):
 
-- [MOp](docs/analysis/mop.md) follows a seven-plane MERFISH run from
-  fiducial registration through adaptive filtering. The
-  [analysis JSON](docs/analysis/mop.json) uses the accelerated Decode defaults.
+- [Standard MERFISH](docs/analysis/standard.md) uses 2D fiducial registration,
+  iterative calibration and adaptive barcode filtering. The
+  [analysis JSON](docs/analysis/standard.json) uses the accelerated Decode defaults.
 - [confocal](docs/analysis/confocal.md): a complete analysis for a confocal
   acquisition.
 - [stitched_decoding](docs/analysis/stitched_decoding.md): the whole sample
