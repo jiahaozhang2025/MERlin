@@ -455,6 +455,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             raise ValueError('decode_read_threads must be a nonnegative integer')
         self.parameters.setdefault('spot_extraction_backend', 'grouped')
         self.parameters.setdefault('barcode_write_backend', 'batched')
+        if not isinstance(self.parameters.get('write_threshold_cache', False), bool):
+            raise ValueError('write_threshold_cache must be true or false')
              
         # Threads for tile decoding, i.e. how many tiles of ONE z plane are
         # decoded at once. Only meaningful with tiling_factor set.

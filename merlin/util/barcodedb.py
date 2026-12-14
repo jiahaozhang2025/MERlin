@@ -4,6 +4,7 @@ import pandas
 import numpy as np
 
 from merlin.core import dataset
+from merlin.util import thresholdcache
 
 
 class BarcodeDB:
@@ -273,6 +274,13 @@ class PyTablesBarcodeDB(BarcodeDB):
     def __init__(self, dataSet: dataset.DataSet, analysisTask):
         super().__init__(dataSet, analysisTask)
 
+    def _threshold_source(self, fov):
+        params = getattr(self._analysisTask, 'parameters', None) or {}
+        if (params.get('write_threshold_cache', False)
+                and hasattr(self._dataSet, '_analysis_result_save_path')):
+            return self._dataSet._analysis_result_save_path(
+                'barcode_data', self._analysisTask, fov, 'barcodes', '.h5')
+
     def empty_database(self, fov: int=None) -> None:
         if fov is None:
             for f in self._dataSet.get_fovs():
@@ -280,6 +288,9 @@ class PyTablesBarcodeDB(BarcodeDB):
 
         self._dataSet.delete_pandas_hdfstore(
             'barcode_data', self._analysisTask, fov, 'barcodes')
+        source = self._threshold_source(fov)
+        if source is not None:
+            thresholdcache.discard(source)
 
     def get_barcodes(self, fov=None, columnList=None, chunkSize=None)\
             -> pandas.DataFrame:
@@ -346,12 +357,21 @@ class PyTablesBarcodeDB(BarcodeDB):
                     start += len(part)
                 return
             table = storer.table
+            offset = 0
+            source = self._threshold_source(fov)
+            if source is not None:
+                for records in thresholdcache.blocks(
+                        source, table.nrows, columns, chunk_size):
+                    offset += len(records)
+                    yield {c: records[c].copy() for c in columns}
+                if offset == table.nrows:
+                    return
             layout = _numeric_blocks(table)
             positions = {name: (field, i)
                          for field, names, _ in (layout or [])
                          for i, name in enumerate(names)}
             direct = all(c in positions for c in columns)
-            for start in range(0, table.nrows, chunk_size):
+            for start in range(offset, table.nrows, chunk_size):
                 stop = min(start + chunk_size, table.nrows)
                 if direct:
                     block = table.read(start, stop)
@@ -459,6 +479,9 @@ class PyTablesBarcodeDB(BarcodeDB):
         # pandas search index. An explicit writer choice always wins.
         batch_with_index = batch_with_index and 'barcode_write_backend' not in parameters
         use_batches = batch_with_index or backend == 'batched'
+        source = self._threshold_source(fov)
+        if source is not None:
+            previous = thresholdcache.stamp(source)
 
         with self._dataSet.open_pandas_hdfstore(
                 'a', 'barcode_data', self._analysisTask, fov, 'barcodes',
@@ -496,3 +519,8 @@ class PyTablesBarcodeDB(BarcodeDB):
                     'barcodes',
                     barcodeInformation.astype(presentType),
                     format='table')
+            if source is not None:
+                total = pandasHDF.get_storer('barcodes').nrows
+
+        if source is not None:
+            thresholdcache.append(source, previous, total, barcodeInformation)

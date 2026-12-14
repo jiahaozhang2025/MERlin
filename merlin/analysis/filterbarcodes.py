@@ -370,7 +370,6 @@ class _ThresholdProjection:
     columns = ('barcode_id', 'mean_intensity', 'min_distance', 'area')
 
     def __init__(self, codebook, distance_bins, area_bins, transform, cache_mb):
-        self.distance = distance_bins
         self.area = area_bins
         self.transform = transform
         self.remaining = cache_mb * 1024**2
@@ -382,6 +381,10 @@ class _ThresholdProjection:
             self.kind[[int(i) for i in ids if 0 <= i < len(self.kind)]] = category
         self.stride = (len(distance_bins)-1) * (len(area_bins)-1)
         self.index_dtype = np.min_scalar_type(2 * self.stride - 1)
+        self.distance_index = _right_closed_bins(distance_bins[1:-1])
+        self.area_index = np.searchsorted(area_bins[1:-1], np.arange(65536), side='right')
+        self.intensity_index = None
+        self.intensity_edges = None
 
     def _project(self, block):
         ids = block['barcode_id']
@@ -390,7 +393,6 @@ class _ThresholdProjection:
         dtype = np.result_type(intensity, distance, area)
         intensity = intensity.astype(dtype, copy=False)
         distance = distance.astype(dtype, copy=False)
-        area = area.astype(dtype, copy=False)
         if ids.dtype == np.uint16:
             kind = self.kind[ids]
         else:
@@ -403,10 +405,11 @@ class _ThresholdProjection:
             intensity, distance, area, kind = (
                 x[keep] for x in (intensity, distance, area, kind))
         transformed = _transform_intensity_values(intensity, self.transform)
-        d = np.digitize(distance, self.distance, right=True) - 1
-        a = np.digitize(area, self.area) - 1
-        np.clip(d, 0, len(self.distance)-2, out=d)
-        np.clip(a, 0, len(self.area)-2, out=a)
+        d = self.distance_index(distance)
+        if area.dtype == np.uint16:
+            a = self.area_index[area]
+        else:
+            a = np.searchsorted(self.area[1:-1], area.astype(dtype, copy=False), side='right')
         d *= len(self.area)-1
         d += a
         d += kind.astype(np.intp) * self.stride
@@ -437,13 +440,15 @@ class _ThresholdProjection:
         return np.max([self._sample_field(db, fov) for fov in fovs])
 
     def accumulate(self, db, fov, intensity_bins, blank, coding):
+        if self.intensity_edges is not intensity_bins:
+            self.intensity_edges = intensity_bins
+            self.intensity_index = _right_closed_bins(intensity_bins[1:-1])
         parts = self.cache.pop(fov, None)
         if parts is None:
             parts = (self._project(block) for block in db.iter_barcode_columns(
                 fov, self.columns))
         for intensity, joint in parts:
-            i = np.digitize(intensity, intensity_bins, right=True) - 1
-            np.clip(i, 0, len(intensity_bins)-2, out=i)
+            i = self.intensity_index(intensity)
             # Place intensity last during accumulation so the cached index
             # is independent of the number of intensity bins.
             flat = joint.astype(np.intp) * blank.shape[0] + i
@@ -1104,6 +1109,8 @@ class GenerateAdaptiveThreshold(analysistask.AnalysisTask):
 
         projection = None
         if (strata is None and type(barcodeDB) is barcodedb.PyTablesBarcodeDB
+                and all(np.all(b[1:] >= b[:-1]) for b in
+                        (distanceBins, areaBins, intensityBins) if b is not None)
                 and type(self)._extract_counts is GenerateAdaptiveThreshold._extract_counts
                 and self.parameters.get('threshold_backend', 'auto') == 'auto'
                 and not set(codebook.get_blank_indexes()).intersection(

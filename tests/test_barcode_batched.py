@@ -10,6 +10,7 @@ import pandas as pd
 from pandas.testing import assert_frame_equal
 
 from merlin.util import barcodedb
+from merlin.util import thresholdcache
 
 
 class _DataSet:
@@ -21,6 +22,12 @@ class _DataSet:
 
     def open_pandas_hdfstore(self, mode, name, task, fov, subdir, **kwargs):
         return pd.HDFStore(self.folder / f'{fov}.h5', mode, **kwargs)
+
+    def _analysis_result_save_path(self, name, task, fov, subdir, suffix):
+        return str(self.folder / f'{fov}{suffix}')
+
+    def delete_pandas_hdfstore(self, name, task, fov, subdir):
+        (self.folder / f'{fov}.h5').unlink(missing_ok=True)
 
 
 def _plane(z=0, traces=False, size=17931):
@@ -101,6 +108,68 @@ class BarcodeWriteTest(unittest.TestCase):
         self.assertEqual(list(db.iter_barcode_columns(5, ['area'])), [])
         with self.assertRaises(ValueError):
             list(db.iter_barcode_columns(5, ['area'], chunk_size=0))
+
+    def test_threshold_cache_append_read_and_reset(self):
+        for backend in ('batched', 'pandas'):
+            db = self.db(backend, barcode_write_backend=backend, write_threshold_cache=True)
+            for z in (0, 1):
+                db.write_barcodes(_plane(z, traces=True, size=11), 5)
+            cache = self.root / backend / '5.h5.threshold'
+            self.assertTrue(cache.is_file())
+            expected = db.get_barcodes(5)
+            with patch.object(barcodedb, '_numeric_blocks', side_effect=AssertionError):
+                self.check_columns(db, expected)
+                chunks = db.iter_barcode_columns(5, ['mean_intensity'], 9)
+                np.testing.assert_array_equal(
+                    np.concatenate([b['mean_intensity'] for b in chunks]),
+                    expected.mean_intensity)
+            blocks = list(db.iter_barcode_columns(5, ['area', 'intensity_21']))
+            np.testing.assert_array_equal(blocks[0]['intensity_21'], expected.intensity_21)
+            db.empty_database(5)
+            self.assertFalse(cache.exists())
+
+    def test_threshold_cache_rejects_rewritten_table(self):
+        db = self.db('replace', write_threshold_cache=True)
+        db.write_barcodes(_plane(size=22), 5)
+        path = self.root / 'replace' / '5.h5'
+        # An independent writer replaces the source with the same row count.
+        other = self.db('other')
+        other.write_barcodes(_plane(4, size=22), 5)
+        (self.root / 'other' / '5.h5').replace(path)
+        expected = db.get_barcodes(5)
+        self.check_columns(db, expected)
+        db.write_barcodes(_plane(5, size=9), 5)
+        chunks = list(db.iter_barcode_columns(5, ['mean_intensity']))
+        np.testing.assert_array_equal(chunks[0]['mean_intensity'],
+                                      db.get_barcodes(5).mean_intensity)
+
+    def test_missing_or_damaged_threshold_cache(self):
+        db = self.db('miss', write_threshold_cache=True)
+        db.write_barcodes(_plane(size=11), 5)
+        cache = self.root / 'miss' / '5.h5.threshold'
+        cache.unlink()
+        db.write_barcodes(_plane(1, size=11), 5)
+        self.assertFalse(cache.exists())
+        expected = db.get_barcodes(5)
+        self.check_columns(db, expected)
+        cache.write_bytes(b'truncated')
+        with self.assertLogs(thresholdcache.__name__, level='WARNING'):
+            self.check_columns(db, expected)
+
+    def test_threshold_cache_failure_mid_field(self):
+        db = self.db('partial', write_threshold_cache=True)
+        db.write_barcodes(_plane(size=22), 5)
+        expected = db.get_barcodes(5)
+        original = thresholdcache.tables.Table.read
+
+        def fault(table, start=None, *args, **kwargs):
+            if table.name == 'inputs' and start == 7:
+                raise OSError('bad cache chunk')
+            return original(table, start, *args, **kwargs)
+
+        with patch.object(thresholdcache.tables.Table, 'read', fault), \
+                self.assertLogs(thresholdcache.__name__, level='WARNING'):
+            self.check_columns(db, expected)
 
     def test_select_records_preserves_table_axes_and_types(self):
         for backend, traces in [('pandas', False), ('batched', True)]:

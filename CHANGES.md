@@ -193,6 +193,13 @@ Opt-in tasks; nothing changes unless an analysis lists them
 
 ### Barcode filtering (`merlin/analysis/filterbarcodes.py`)
 
+- `GenerateAdaptiveThreshold` now shares the filter's exact bin lookup for
+  floating-point intensities and distances, including on existing tables.
+- `write_threshold_cache` on Decode saves a compressed four-column copy
+  next to each barcode table. The standard analysis example enables it.
+  Other workflows default to off. With a valid cache, only Filter needs to
+  decompress full records during pooled thresholding and filtering.
+  Missing or stale caches fall back to the original barcode table.
 - `AdaptiveFilterBarcodes` now filters standard pooled PyTables data in
   batches. It builds a DataFrame only for surviving rows, preserves
   duplicate row labels and builds the normal index on the output table.

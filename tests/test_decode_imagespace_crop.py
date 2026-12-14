@@ -658,6 +658,8 @@ class DecodeDefaultTests(unittest.TestCase):
                 light_decode('A', True, decode_row_strip_height=height)
         with self.assertRaisesRegex(ValueError, 'decode_read_threads'):
             light_decode('A', True, decode_read_threads=-1)
+        with self.assertRaisesRegex(ValueError, 'write_threshold_cache'):
+            light_decode('A', True, write_threshold_cache='false')
         with self.assertRaisesRegex(ValueError, 'dot_product_backend'):
             light_decode('A', True, dot_product_backend='invalid')
         task = light_decode('A', True, use_gpu=True, decode_row_strip_height=256)

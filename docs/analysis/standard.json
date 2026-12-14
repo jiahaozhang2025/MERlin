@@ -88,6 +88,7 @@
         "resumable_z_decoding": false,
         "per_z_slice_num_threads": 1,
         "extract_intensity_traces": true,
+        "write_threshold_cache": true,
         "torch_num_threads": 1,
         "distance_metric": "dot_product",
         "magnitude_threshold": 0,

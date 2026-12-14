@@ -774,12 +774,50 @@ change, and without it the images are exactly as before.
 
 ## Barcode filtering
 
+**Sharing decoded records.** The standard workflow fits a pooled
+threshold before it can decide which records to keep. Decode already
+has all the data needed for that fit when it writes each plane. With
+`write_threshold_cache` enabled on Decode, it also writes
+`barcode_data_<fov>.h5.threshold` alongside the complete barcode table.
+This compressed HDF5 file contains the stored barcode ID and area
+(uint16), mean intensity and minimum distance (float32). These are the
+original values, so changing the histogram resolution or intensity
+transform requires no new decoding. Filter still reads the complete
+records once to preserve all columns of the surviving rows.
+
+The option is enabled in [standard.json](docs/analysis/standard.json)
+and defaults to off elsewhere. It trades disk space and a small increase
+in write time for a faster pooled fit. The main table remains authoritative.
+The reader checks the source file identity, size, timestamps, row count
+and cache schema. HDF5 checksums protect compressed chunks. If the cache
+is missing, stale or unreadable, the reader continues from the main table
+at the first unread row. Resetting an enabled Decode fragment removes its
+cache. The cache files can also be removed after a run. Existing decoded
+tables can use the faster bin lookup without any extra files.
+
+**Measured cost of the disk cache.** Each acquisition contained 12 fields
+of seven planes with per-bit traces. On one core with 4 GiB, repeating
+Threshold twice per method on the same tables gave these mean times.
+The updated path uses the same exact float32 bin lookup as Filter.
+
+| Acquisition | `39d59e4` | Updated without disk cache | Updated with disk cache | Extra storage |
+| --- | ---: | ---: | ---: | ---: |
+| LOW | 38.45 s | 32.89 s | 7.28 s | 1.15 GB |
+| HIGH | 35.66 s | 30.40 s | 7.08 s | 1.05 GB |
+
+In a separate replay through the Decode writer, Threshold and Filter,
+the extra files cost 5.8 s on LOW and 6.2 s on HIGH to write. The sum
+of the three stages fell from 132.8 to 103.7 s on LOW and from 124.0 to
+98.7 s on HIGH. The replay includes writing all decoded tables, filtered
+tables and sampled images. It excludes reconstructing the input planes,
+image processing, startup and verification. These are storage-dependent
+timings for those three stages. Shared storage load can change them.
+
 **Building the pooled histogram.** `GenerateAdaptiveThreshold` samples up
 to 20 completed fields by default to choose the intensity range. The
 distance and area edges are already known. With `threshold_backend` set
-to its default of `auto`, the task reads standard PyTables records in
-batches of 131,072. It extracts the four columns it needs and releases the
-wide records, including per-bit traces. For each sampled barcode it keeps
+to its default of `auto`, the task reads up to 131,072 records at a time
+from the disk cache or the complete table. For each sampled barcode it keeps
 the transformed intensity and a single index encoding blank or coding,
 distance bin and area bin. With float32 intensity and the standard grid
 these arrays use six bytes per barcode.
@@ -804,7 +842,7 @@ Location strata, custom database implementations, overridden counting
 methods and overlapping blank and coding IDs use that path automatically.
 Both paths use the same sampling rule, saved arrays and cutoff solver.
 
-**Threshold benchmark.** Each acquisition had 12 completed fields with
+**Earlier threshold benchmark without the disk cache.** Each acquisition had 12 completed fields with
 per-bit traces. All 12 fit in the sample cache. Times include reading
 the decoded tables and saving the threshold task results. They exclude
 worker startup, the separate cutoff calculation and downstream filtering.

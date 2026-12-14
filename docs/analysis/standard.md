@@ -85,12 +85,19 @@ The example keeps sampled diagnostic images for preprocessing, decoding
 and filtering. It skips intermediate Optimize TIFFs and starts each
 Decode fragment fresh.
 
-[Threshold](../../DETAILED_WALKTHROUGH.md#barcode-filtering) streams the
-decoded tables and caches up to 1024 MiB of compact sample arrays by
-default. This saves a second read of the sampled fields that fit. For
-smaller workers, lower `threshold_cache_mb` in the Threshold parameters.
-Zero disables caching. To reproduce the original DataFrame implementation,
-set `"threshold_backend": "legacy"`. Neither setting changes the 5% target.
+The example enables `"write_threshold_cache": true` in Decode. Each
+`barcode_data_<fov>.h5.threshold` file holds four compressed columns for
+[Threshold](../../DETAILED_WALKTHROUGH.md#barcode-filtering). On the two
+tested acquisitions with per-bit traces, this added about 8% to the
+barcode storage. For less disk use, set the option to `false` or omit it.
+Existing tables work without rerunning Decode. You can delete the
+`.threshold` files after the tasks finish. Keep the original `.h5` tables.
+
+Separately, `threshold_cache_mb` in Threshold limits the sampled arrays
+kept in memory to 1024 MiB by default. Lower it for smaller workers, or
+use 0 to disable the in-memory cache. To reproduce the original DataFrame
+implementation, set `"threshold_backend": "legacy"`. These settings leave
+the 5% target unchanged.
 
 `Filter05` applies the pooled cutoff to batches of decoded records and
 keeps the full columns of surviving rows. The filtered table still has
