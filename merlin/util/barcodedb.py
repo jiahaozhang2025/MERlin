@@ -363,6 +363,56 @@ class PyTablesBarcodeDB(BarcodeDB):
                     result = {c: part[c].to_numpy(copy=True) for c in columns}
                 yield result
 
+    def get_selected_barcodes(self, fov, columns, select, chunk_size=16384):
+        """Filter native numeric records before materializing a DataFrame.
+
+        select receives the requested arrays and returns one boolean per row.
+        Return None for layouts that need the caller's pandas implementation.
+        Preserve original column order and row labels, including duplicates.
+        """
+        if chunk_size <= 0:
+            raise ValueError('chunk_size must be positive')
+        try:
+            store = self._dataSet.open_pandas_hdfstore(
+                'r', 'barcode_data', self._analysisTask, fov, 'barcodes')
+        except FileNotFoundError:
+            return None
+        with store:
+            if 'barcodes' not in store:
+                return None
+            storer = store.get_storer('barcodes')
+            if not storer.is_table:
+                return None
+            table = storer.table
+            # Let pandas interpret axis metadata and verify the physical
+            # dtypes before treating any of the table blocks as numeric.
+            sample = store.select('barcodes', start=0, stop=1)
+            if not _numeric_barcodes(sample, {}):
+                return None
+            layout = _record_layout(table, sample, {})
+            if layout is None or not all(c in sample for c in columns):
+                return None
+            positions = {name: (field, i) for field, names, _ in layout
+                         for i, name in enumerate(names)}
+            inputs = [positions[c] for c in columns]
+            kept = []
+            buffer = np.empty(min(chunk_size, table.nrows), dtype=table.dtype)
+            for start in range(0, table.nrows, chunk_size):
+                stop = min(start + chunk_size, table.nrows)
+                block = buffer[:stop - start]
+                table.read(start, stop, out=block)
+                mask = np.asarray(select(*(block[field][:, i] for field, i in inputs)))
+                if mask.dtype != np.bool_ or mask.shape != (len(block),):
+                    raise ValueError('select must return one boolean per row')
+                if np.any(mask):
+                    kept.append(block[mask])
+        if not kept:
+            return sample.iloc[:0]
+        rows = np.concatenate(kept)
+        data = {name: rows[field][:, i] for name, (field, i) in positions.items()}
+        index = pandas.Index(rows['index'], name=sample.index.name)
+        return pandas.DataFrame(data, index=index, columns=sample.columns, copy=False)
+
     def get_filtered_barcodes(
             self, areaThreshold: int, intensityThreshold: float,
             distanceThreshold: float=None, fov: int=None, chunksize: int=None):
@@ -385,7 +435,7 @@ class PyTablesBarcodeDB(BarcodeDB):
         return allBarcodes[allBarcodes['area'] == area]['mean_intensity']
 
     def write_barcodes(self, barcodeInformation: pandas.DataFrame,
-                       fov: int=None) -> None:
+                       fov: int=None, *, batch_with_index: bool=False) -> None:
         if len(barcodeInformation) <= 0:
             return
 
@@ -393,7 +443,7 @@ class PyTablesBarcodeDB(BarcodeDB):
             for f in barcodeInformation.fov.unique():
                 self.write_barcodes(
                         barcodeInformation.loc[barcodeInformation['fov'] == f],
-                        fov=f)
+                        fov=f, batch_with_index=batch_with_index)
             # Without this the per-fov slices are written and then the whole
             # frame is appended again to a fov=None store. Unreachable today --
             # all nine call sites in this fork pass fov explicitly -- but the
@@ -405,6 +455,10 @@ class PyTablesBarcodeDB(BarcodeDB):
         backend = parameters.get('barcode_write_backend', 'pandas')
         if backend not in ('pandas', 'batched'):
             raise ValueError('barcode_write_backend must be pandas or batched')
+        # A task can opt into packing batches while retaining its usual
+        # pandas search index. An explicit writer choice always wins.
+        batch_with_index = batch_with_index and 'barcode_write_backend' not in parameters
+        use_batches = batch_with_index or backend == 'batched'
 
         with self._dataSet.open_pandas_hdfstore(
                 'a', 'barcode_data', self._analysisTask, fov, 'barcodes',
@@ -424,7 +478,7 @@ class PyTablesBarcodeDB(BarcodeDB):
                 if column not in barcodeInformation.columns
                 and not column.startswith('intensity_')
             ]
-            if missingColumns or backend == 'pandas':
+            if missingColumns or not use_batches:
                 barcodeInformation = barcodeInformation.copy()
             for column in missingColumns:
                 barcodeInformation[column] = np.nan
@@ -433,8 +487,10 @@ class PyTablesBarcodeDB(BarcodeDB):
                            in tablesType.items()
                            if column in barcodeInformation.columns}
 
-            if backend == 'batched' and _numeric_barcodes(barcodeInformation, presentType):
+            if use_batches and _numeric_barcodes(barcodeInformation, presentType):
                 _append_batched(pandasHDF, barcodeInformation, presentType)
+                if batch_with_index:
+                    pandasHDF.create_table_index('barcodes', columns=['index'])
             else:
                 pandasHDF.append(
                     'barcodes',

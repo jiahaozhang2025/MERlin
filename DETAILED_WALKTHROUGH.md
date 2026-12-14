@@ -826,6 +826,49 @@ and all 37 columns. For larger runs, most fields may fall outside the
 sample. With saved bin edges, counting the same fields once took 27.0 s
 versus 46.0 s on LOW and 25.5 s versus 39.3 s on HIGH.
 
+**Applying the pooled cutoff.** With `filter_backend` set to its default
+of `auto`, `AdaptiveFilterBarcodes` reads standard numeric PyTables records
+into a reusable buffer of 16,384 rows. HDF5 still decompresses full records,
+including per-bit traces. Only intensity, distance and area determine the
+decision. The filter saves complete records for surviving rows, in order,
+and builds one DataFrame from them. Memory therefore depends on how many
+rows pass. Optional z duplicate removal still sees all survivors in the
+field together. Diagnostic images still use the final surviving labels.
+
+The filter computes the keep mask once per field using the strict
+blank-fraction cutoff. For float32 intensity after transformation and
+float32 distance, it groups values by the high 16 bits. If both ends of
+that range fall in the same bin, a lookup gives the exact answer.
+For a range that crosses an edge, it searches the saved edges with the
+original value. Other precisions use the original values throughout.
+The 65,536 possible uint16 area values each have their own lookup entry.
+
+Filtered tables keep their row labels, column types and auxiliary search
+index. By default the writer packs batches and builds the index after
+writing. An explicit `barcode_write_backend` still takes precedence.
+Choose `pandas` for the pandas writer or `batched` to skip index creation.
+Use `filter_backend` = `legacy` for the previous whole-field read and
+selection. Custom selection methods, nonstandard table layouts and
+location-stratified filtering keep their existing paths.
+
+**Filter benchmark.** On the same two acquisitions as the threshold
+benchmark, the filter used the saved thresholds with the nominal 5%
+target. Each time covers 12 fields, including cutoff calculation, table
+reads and writes, index creation and the three sampled TIFFs. The two
+implementations ran in both orders on the same worker per acquisition.
+Times are means of two runs, and peak memory is the higher of the two
+measurements. Each worker had one core and 4 GiB. The measurements
+exclude worker startup and output verification.
+
+| Acquisition | `5847494` | Updated | Time saved | Peak RSS before → after |
+| --- | ---: | ---: | ---: | ---: |
+| LOW | 42.6 s | 28.5 s | 33.0% | 3,096 → 1,105 MiB |
+| HIGH | 45.8 s | 32.1 s | 30.0% | 2,919 → 1,161 MiB |
+
+Every run reproduced the 11,974,873 retained rows across both acquisitions,
+including row order, index and all 37 columns. Indexed queries returned
+the same rows. The six filtered images matched pixel for pixel.
+
 **`threshold_solver_method: cumulative_bins`** (default). The adaptive filter
 bins barcodes by intensity, distance and area, ranks the bins by blank
 fraction, and keeps the best bins up to the target misidentification rate.

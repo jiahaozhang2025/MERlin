@@ -102,6 +102,48 @@ class BarcodeWriteTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(db.iter_barcode_columns(5, ['area'], chunk_size=0))
 
+    def test_select_records_preserves_table_axes_and_types(self):
+        for backend, traces in [('pandas', False), ('batched', True)]:
+            db = self.db(backend, barcode_write_backend=backend)
+            for z in [0, 1]:
+                frame = _plane(z, traces=traces, size=51)
+                frame.index = pd.Index(np.arange(51) * 3, name='spot')
+                frame.loc[12, 'x'] = np.nan
+                db.write_barcodes(frame, 5)
+            source = db.get_barcodes(5)
+            for lower in (0, 4, 99):
+                actual = db.get_selected_barcodes(
+                    5, ['area', 'min_distance'],
+                    lambda a, d: (a >= lower) & (d < 5), chunk_size=7)
+                expected = source[(source.area >= lower) & (source.min_distance < 5)]
+                assert_frame_equal(actual, expected, check_exact=True, check_index_type=True)
+            with self.assertRaisesRegex(ValueError, 'boolean'):
+                db.get_selected_barcodes(5, ['area'], lambda a: a)
+
+    def test_select_falls_back_on_nonstandard_layouts(self):
+        db = self.db('custom')
+        self.assertIsNone(db.get_selected_barcodes(5, ['area'], None))
+        frame = _plane(size=16)
+        for kwargs in [dict(format='fixed'), dict(format='table', data_columns=['area'])]:
+            with pd.HDFStore(self.root / 'custom' / '5.h5', 'w') as store:
+                store.put('barcodes', frame, **kwargs)
+            self.assertIsNone(db.get_selected_barcodes(5, ['area'], None))
+
+    def test_indexed_batches_respect_explicit_writer(self):
+        frame = _plane(size=9123, traces=True)
+        for writer in (None, 'pandas', 'batched'):
+            options = {} if writer is None else {'barcode_write_backend': writer}
+            target = self.db(str(writer), **options)
+            with patch.object(barcodedb, '_append_batched',
+                              wraps=barcodedb._append_batched) as batch:
+                target.write_barcodes(frame, 5, batch_with_index=True)
+                self.assertEqual(batch.called, writer != 'pandas')
+            with pd.HDFStore(self.root / str(writer) / '5.h5', 'r') as store:
+                table = store.get_storer('barcodes').table
+                self.assertEqual(table.cols.index.is_indexed, writer != 'batched')
+                assert_frame_equal(store.select('barcodes', where='index >= 9000'),
+                                   store['barcodes'].iloc[9000:], check_exact=True)
+
     def test_two_planes(self):
         for traces in (False, True):
             with self.subTest(traces=traces):

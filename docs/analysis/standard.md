@@ -91,3 +91,10 @@ default. This saves a second read of the sampled fields that fit. For
 smaller workers, lower `threshold_cache_mb` in the Threshold parameters.
 Zero disables caching. To reproduce the original DataFrame implementation,
 set `"threshold_backend": "legacy"`. Neither setting changes the 5% target.
+
+`Filter05` applies the pooled cutoff to batches of decoded records and
+keeps the full columns of surviving rows. The filtered table still has
+its row index, and the sampled TIFFs use the same surviving labels.
+For a comparison with the previous whole-field filter, set
+`"filter_backend": "legacy"` in the Filter05 parameters. This setting is
+independent of `threshold_backend` on Threshold.

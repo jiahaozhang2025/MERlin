@@ -1198,6 +1198,64 @@ class GenerateAdaptiveThreshold(analysistask.AnalysisTask):
                     time.sleep(self.parameters['poll_interval'])
 
 
+def _right_closed_bins(edges):
+    """Exact search for intensity or distance, usually stored as float32.
+
+    Within a fixed sign, exponent and first seven mantissa bits, finite
+    floats are monotonic. If the two endpoint values land in the same bin,
+    every value sharing those 16 bits has that bin. Search the original
+    values for prefixes straddling an edge, including the infinity/NaN
+    transition. No edge or input is rounded to a coarser precision.
+    """
+    prefixes = np.arange(65536, dtype=np.uint32) << 16
+    with np.errstate(invalid='ignore'):
+        first = np.searchsorted(edges, prefixes.view(np.float32), side='left')
+        last = np.searchsorted(edges, (prefixes | 65535).view(np.float32), side='left')
+    bins = np.where(first == last, first, -1)
+
+    def lookup(values):
+        if values.dtype != np.float32:
+            return np.searchsorted(edges, values, side='left')
+        result = bins[values.view(np.uint32) >> 16]
+        ambiguous = np.flatnonzero(result < 0)
+        if len(ambiguous):
+            result[ambiguous] = np.searchsorted(edges, values[ambiguous], side='left')
+        return result
+
+    return lookup
+
+
+def _pooled_selector(task, threshold):
+    """Build a reusable three-column predicate for one pooled filter."""
+    transform = _get_intensity_transform_method(task.parameters)
+    keep = task.get_blank_fraction_histogram() < threshold
+    edges = (task.get_intensity_bins(), task.get_distance_bins(), task.get_area_bins())
+    if any(len(e) != n + 1 or not np.all(e[1:] >= e[:-1])
+           for e, n in zip(edges, keep.shape)):
+        return None
+    # Searching only the interior edges folds underflow and overflow into
+    # the outer bins, just like digitize followed by clipping. Area is the
+    # only left-closed axis. Its usual uint16 values admit an exact lookup.
+    intensity_edges, distance_edges, area_edges = (e[1:-1] for e in edges)
+    intensity_bins = _right_closed_bins(intensity_edges)
+    distance_bins = _right_closed_bins(distance_edges)
+    area_bins = np.searchsorted(area_edges, np.arange(65536), side='right')
+
+    def select(intensity, distance, area):
+        dtype = np.result_type(intensity, distance, area)
+        values = _transform_intensity_values(
+            intensity.astype(dtype, copy=False), transform).astype(dtype, copy=False)
+        i = intensity_bins(values)
+        d = distance_bins(distance.astype(dtype, copy=False))
+        if area.dtype == np.uint16:
+            a = area_bins[area]
+        else:
+            a = np.searchsorted(area_edges, area.astype(dtype, copy=False), side='right')
+        return keep[i, d, a]
+
+    return select
+
+
 class AdaptiveFilterBarcodes(AbstractFilterBarcodes):
 
     """
@@ -1241,6 +1299,9 @@ class AdaptiveFilterBarcodes(AbstractFilterBarcodes):
                 self.dataSet, self.parameters['write_images_seed'])
             self.parameters.setdefault('write_filtered_fovs', fovs)
             self.parameters.setdefault('write_filtered_z', zIndexes)
+
+        if self.parameters.get('filter_backend', 'auto') not in ('auto', 'legacy'):
+            raise ValueError('filter_backend must be auto or legacy')
 
         # Location-stratified threshold (select_barcodes). Read with .get:
         # absent (or false) nothing is filled in, so a pooled filter saves
@@ -1358,20 +1419,31 @@ class AdaptiveFilterBarcodes(AbstractFilterBarcodes):
                                'blank/coding assignments.')
 
         bcDatabase = self.get_barcode_database()
-        currentBarcodes = decodeTask.get_barcode_database()\
-            .get_barcodes(fragmentIndex)
-        print(len(currentBarcodes))
-        print(currentBarcodes.columns)
-        print(threshold)
-        currentBarcodes = adaptiveTask.extract_barcodes_with_threshold(
-            threshold, currentBarcodes)
-        print(len(currentBarcodes))
-        
+        source = decodeTask.get_barcode_database()
+        currentBarcodes = None
+        if (self.parameters.get('filter_backend', 'auto') == 'auto'
+                and type(source) is barcodedb.PyTablesBarcodeDB
+                and isinstance(adaptiveTask, GenerateAdaptiveThreshold)
+                and type(adaptiveTask).extract_barcodes_with_threshold
+                is GenerateAdaptiveThreshold.extract_barcodes_with_threshold):
+            select = _pooled_selector(adaptiveTask, threshold)
+            if select is not None:
+                currentBarcodes = source.get_selected_barcodes(
+                    fragmentIndex, ('mean_intensity', 'min_distance', 'area'), select)
+        streamed = currentBarcodes is not None
+        if not streamed:
+            currentBarcodes = adaptiveTask.extract_barcodes_with_threshold(
+                threshold, source.get_barcodes(fragmentIndex))
+
         # do z duplicates after adaptive threshold
         if self.parameters['remove_z_duplicated_barcodes']:
             currentBarcodes = self._remove_z_duplicate_barcodes(currentBarcodes)
 
-        bcDatabase.write_barcodes(currentBarcodes, fov=fragmentIndex)
+        if streamed and type(bcDatabase) is barcodedb.PyTablesBarcodeDB:
+            bcDatabase.write_barcodes(currentBarcodes, fov=fragmentIndex,
+                                      batch_with_index=True)
+        else:
+            bcDatabase.write_barcodes(currentBarcodes, fov=fragmentIndex)
         self._write_filtered_images_if_requested(fragmentIndex, currentBarcodes)
 
     def select_barcodes(self, fragmentIndex: int, barcodes: pandas.DataFrame):

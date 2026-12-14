@@ -5,7 +5,54 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from merlin.analysis.filterbarcodes import GenerateAdaptiveThreshold, _ThresholdProjection
+from merlin.analysis.filterbarcodes import (
+    GenerateAdaptiveThreshold, _ThresholdProjection, _pooled_selector,
+    _right_closed_bins)
+
+
+class PooledSelectionTests(unittest.TestCase):
+    def test_float_lookup_at_edges_and_in_every_prefix(self):
+        edges = np.array([-100.125, -1., -1., -1.e-38, 0., .1, .25, 1., 2.8, 100.])
+        rounded = edges.astype('f4')
+        prefixes = np.arange(65536, dtype=np.uint32) << 16
+        # Include both signs, subnormals, signed zeros, infinities and NaNs.
+        values = np.concatenate([
+            (prefixes | low).view('f4') for low in (0, 12345, 65535)] + [
+            rounded, np.nextafter(rounded, np.float32(-np.inf)),
+            np.nextafter(rounded, np.float32(np.inf))])
+        with np.errstate(invalid='ignore'):
+            for bins in (edges, rounded, edges[:0]):
+                lookup = _right_closed_bins(bins)
+                for data in (values, values[::3], edges):
+                    np.testing.assert_array_equal(
+                        lookup(data), np.searchsorted(bins, data, side='left'))
+
+    def test_pooled_mask_matches_dataframe(self):
+        # Repeated edges, equality with the cutoff, and values outside the
+        # grid must follow the same rules as the reference digitize + clip.
+        fractions = np.arange(36).reshape(4, 3, 3) % 5
+        task = SimpleNamespace(
+            parameters={}, get_blank_fraction_histogram=lambda: fractions,
+            get_intensity_bins=lambda: np.array([0., 1., 2., 2., 4.]),
+            get_distance_bins=lambda: np.array([0., .25, .5, 1.]),
+            get_area_bins=lambda: np.array([1., 2., 5., 12.]))
+        intensity, distance, area = np.meshgrid(
+            [-1., 0., 1., 1.001, 2., 10., 100., 1000., np.inf, np.nan],
+            [-1., 0., .25, .25001, .5, 1., np.inf, np.nan], [0, 1, 2, 4, 5, 65535])
+        with np.errstate(divide='ignore', invalid='ignore'):
+            for transform in ('linear', 'log10'):
+                task.parameters['intensity_transform'] = transform
+                select = _pooled_selector(task, 2.)
+                for dtype in ('u2', 'i4', 'f8'):
+                    frame = pd.DataFrame(dict(mean_intensity=intensity.ravel().astype('f4'),
+                                              min_distance=distance.ravel().astype('f4'),
+                                              area=area.ravel().astype(dtype)))
+                    expected = GenerateAdaptiveThreshold.extract_barcodes_with_threshold(
+                        task, 2., frame)
+                    mask = select(*(frame[c].to_numpy() for c in frame))
+                    pd.testing.assert_frame_equal(frame[mask], expected, check_exact=True)
+        task.get_area_bins = lambda: np.array([12., 5., 2., 1.])
+        self.assertIsNone(_pooled_selector(task, 2.))
 
 
 class _Chunks:

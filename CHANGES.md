@@ -193,6 +193,12 @@ Opt-in tasks; nothing changes unless an analysis lists them
 
 ### Barcode filtering (`merlin/analysis/filterbarcodes.py`)
 
+- `AdaptiveFilterBarcodes` now filters standard pooled PyTables data in
+  batches. It builds a DataFrame only for surviving rows, preserves
+  duplicate row labels and builds the normal index on the output table.
+  The default `filter_backend` is `auto`. Set it to `legacy` for the
+  previous whole-field implementation. Location-stratified filters and
+  custom selection rules keep their existing implementations.
 - `GenerateAdaptiveThreshold` now reads pooled PyTables barcodes in batches
   by default. It caches transformed intensity and a combined blank/coding,
   distance and area bin for sampled fields. This avoids a second read for

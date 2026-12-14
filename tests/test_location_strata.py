@@ -24,6 +24,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -686,6 +687,22 @@ def calculate(task, target, minimum):
 
 
 class FilterTests(_Pipeline):
+
+    def test_filter_backends_with_z_duplicate_removal(self):
+        with self.assertRaisesRegex(ValueError, 'filter_backend'):
+            filter_task(self.ds, 'BadFilterBackend', 'ThreshP', filter_backend='bad')
+        with patch.object(filterbarcodes, '_pooled_selector',
+                          wraps=filterbarcodes._pooled_selector) as select:
+            _, original = self.run_filter('FilterLegacy', 'ThreshP',
+                                          filter_backend='legacy',
+                                          remove_z_duplicated_barcodes=True)
+            select.assert_not_called()
+            task, streamed = self.run_filter('FilterStream', 'ThreshP',
+                                             remove_z_duplicated_barcodes=True)
+            self.assertNotIn('filter_backend', task.parameters)
+            self.assertEqual(select.call_count, len(self.ds.get_fovs()))
+        for f in self.ds.get_fovs():
+            pd.testing.assert_frame_equal(original[f], streamed[f], check_exact=True)
 
     def test_output_column_order_and_summaries(self):
         task, kept = self.run_filter('FilterS', 'ThreshS',
