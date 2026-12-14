@@ -50,6 +50,10 @@ major change was made.
     standard tables. The [output guide](docs/analysis/standard.md#choosing-what-to-store-per-barcode)
     explains when the 15 common columns suffice and when to keep per-bit
     intensities.
+  - The optional [compact writer](docs/analysis/standard.md#optional-compact-barcode-files)
+    stores constant metadata once per batch and stores varying columns
+    separately. MERlin can read both layouts. Leave the default writer
+    enabled for direct pandas HDF5 access.
 - `softmax_temperature`: Controls optional softmax top-1 probabilities for
   machine-learning and confidence-based workflows.
 - `crop_in_image_space` (default true): Cuts each FOV to its crop region before

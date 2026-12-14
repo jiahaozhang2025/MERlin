@@ -113,6 +113,36 @@ Threshold uses `barcode_id`, `mean_intensity`, `min_distance` and `area`.
 Filter05 can select calls with either output. Both settings preserve
 `unique_id` for linking calls to the optional label images.
 
+### Optional compact barcode files
+
+To keep every column from the standard example, add only
+`"barcode_write_backend": "compact"` to the **Decode** parameters.
+The example will still write the per-bit traces and threshold cache.
+
+If you need just the 15 common columns, use the settings below.
+Threshold can read its four inputs directly from the compact file.
+
+```json
+{
+  "barcode_write_backend": "compact",
+  "extract_intensity_traces": false,
+  "write_threshold_cache": false
+}
+```
+
+Compact storage is lossless for the columns you request. Set
+`extract_intensity_traces` to true to preserve all per-bit values as well.
+When every row in a batch shares a field number, z value, global z value
+or cell assignment, MERlin stores that value once. It keeps all individual
+values for a column that varies, including different cells in one plane.
+
+**Compatibility.** Compact files use a different HDF5 layout. Use MERlin's
+`decode_task.get_barcode_database().get_barcodes(fov=5)` to read either
+format. Keep the default `"batched"` writer if a script uses
+`pandas.read_hdf(path, "barcodes")`, reads PyTables rows directly or runs
+an older MERlin release. Existing FOV files retain their original format
+on append. Use a fresh Decode task when changing formats.
+
 ### Threshold cache
 
 The example enables `"write_threshold_cache": true` in Decode. Each

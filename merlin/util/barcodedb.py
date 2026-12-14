@@ -4,7 +4,7 @@ import pandas
 import numpy as np
 
 from merlin.core import dataset
-from merlin.util import thresholdcache
+from merlin.util import compactbarcodes, thresholdcache
 
 try:
     from merlin.util import _barcode_rows
@@ -330,6 +330,9 @@ class PyTablesBarcodeDB(BarcodeDB):
                         'r', 'barcode_data', self._analysisTask,
                         fov, 'barcodes') as pandasHDF:
 
+                    if compactbarcodes.ROOT in pandasHDF:
+                        table = compactbarcodes.CompactTable(pandasHDF)
+                        return table.frame(columnList)
                     if 'barcodes' not in pandasHDF:
                         return pandas.DataFrame()
 
@@ -369,10 +372,11 @@ class PyTablesBarcodeDB(BarcodeDB):
         except FileNotFoundError:
             return  # A completed, empty decode can have no file.
         with store:
-            if 'barcodes' not in store:
+            compact = compactbarcodes.ROOT in store
+            if not compact and 'barcodes' not in store:
                 return
-            storer = store.get_storer('barcodes')
-            if not storer.is_table:
+            storer = None if compact else store.get_storer('barcodes')
+            if storer is not None and not storer.is_table:
                 start = 0
                 while True:
                     part = store.select('barcodes', start=start, stop=start + chunk_size)
@@ -381,7 +385,7 @@ class PyTablesBarcodeDB(BarcodeDB):
                     yield {c: part[c].to_numpy(copy=True) for c in columns}
                     start += len(part)
                 return
-            table = storer.table
+            table = compactbarcodes.CompactTable(store) if compact else storer.table
             offset = 0
             source = self._threshold_source(fov)
             if source is not None:
@@ -391,6 +395,9 @@ class PyTablesBarcodeDB(BarcodeDB):
                     yield {c: records[c].copy() for c in columns}
                 if offset == table.nrows:
                     return
+            if compact:
+                yield from table.blocks(columns, chunk_size, start=offset)
+                return
             layout = _numeric_blocks(table)
             positions = {name: (field, i)
                          for field, names, _ in (layout or [])
@@ -423,6 +430,11 @@ class PyTablesBarcodeDB(BarcodeDB):
         except FileNotFoundError:
             return None
         with store:
+            if compactbarcodes.ROOT in store:
+                table = compactbarcodes.CompactTable(store)
+                if not columns or not all(c in table.columns for c in columns):
+                    return None
+                return table.selected(columns, select, chunk_size)
             if 'barcodes' not in store:
                 return None
             storer = store.get_storer('barcodes')
@@ -498,21 +510,25 @@ class PyTablesBarcodeDB(BarcodeDB):
         # Compression settings only affect newly created tables.
         parameters = getattr(self._analysisTask, 'parameters', None) or {}
         backend = parameters.get('barcode_write_backend', 'pandas')
-        if backend not in ('pandas', 'batched'):
-            raise ValueError('barcode_write_backend must be pandas or batched')
+        if backend not in ('pandas', 'batched', 'compact'):
+            raise ValueError('barcode_write_backend must be pandas, batched or compact')
         # A task can opt into packing batches while retaining its usual
         # pandas search index. An explicit writer choice always wins.
         batch_with_index = batch_with_index and 'barcode_write_backend' not in parameters
-        use_batches = batch_with_index or backend == 'batched'
+        use_batches = batch_with_index or backend in ('batched', 'compact')
         source = self._threshold_source(fov)
         if source is not None:
             previous = thresholdcache.stamp(source)
 
+        complib = parameters.get('barcode_complib', 'blosc:lz4')
+        level = int(parameters.get('barcode_complevel', 5) or 0)
         with self._dataSet.open_pandas_hdfstore(
                 'a', 'barcode_data', self._analysisTask, fov, 'barcodes',
-                complib=parameters.get('barcode_complib', 'blosc:lz4'),
-                complevel=int(parameters.get('barcode_complevel', 5) or 0)
-        ) as pandasHDF:
+                complib=complib, complevel=level) as pandasHDF:
+            # Resume the physical layout already on disk, even if a saved
+            # task was reloaded with different writer defaults.
+            compact = (compactbarcodes.ROOT in pandasHDF or
+                       (backend == 'compact' and 'barcodes' not in pandasHDF))
             tablesType = self._get_bc_column_types()
             # Fill only columns the writer genuinely forgot. An absent
             # intensity_* block means the decode ran with
@@ -535,7 +551,13 @@ class PyTablesBarcodeDB(BarcodeDB):
                            in tablesType.items()
                            if column in barcodeInformation.columns}
 
-            if use_batches and _numeric_barcodes(barcodeInformation, presentType):
+            if compact:
+                if not _numeric_barcodes(barcodeInformation, presentType):
+                    raise ValueError('Compact barcodes require numeric columns '
+                                     'and an int64 index')
+                total = compactbarcodes.append(
+                    pandasHDF, barcodeInformation, presentType, complib, level)
+            elif use_batches and _numeric_barcodes(barcodeInformation, presentType):
                 _append_batched(pandasHDF, barcodeInformation, presentType)
                 if batch_with_index:
                     pandasHDF.create_table_index('barcodes', columns=['index'])
@@ -544,7 +566,7 @@ class PyTablesBarcodeDB(BarcodeDB):
                     'barcodes',
                     barcodeInformation.astype(presentType),
                     format='table')
-            if source is not None:
+            if source is not None and not compact:
                 total = pandasHDF.get_storer('barcodes').nrows
 
         if source is not None:

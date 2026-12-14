@@ -301,6 +301,98 @@ class BarcodeWriteTest(unittest.TestCase):
         assert_frame_equal(full.get_barcodes(5), expected, check_exact=True)
         assert_frame_equal(lean.get_barcodes(5), expected[keep], check_exact=True)
 
+    def test_compact_append_reads_and_selection(self):
+        ref = self.db('ref', barcode_write_backend='batched')
+        db = self.db('test', barcode_write_backend='compact',
+                     write_threshold_cache=True)
+        for z in (4, 1):
+            frame = _plane(z, traces=True, size=8211)
+            frame['global_z'] = np.float32(z * .5)
+            if z == 1:
+                # Repeated row labels, interleaved cells and mixed z must survive.
+                frame.index = pd.Index((np.arange(len(frame)) // 3)[::-1])
+                frame['cell_index'] = np.arange(len(frame)) % 7
+                frame.loc[1, 'z'] = 8
+            for target in (ref, db):
+                target.write_barcodes(frame, 5)
+        self.check_readers()
+        expected = ref.get_barcodes(5)
+        for threshold in (-1, 8, 12):
+            result = db.get_selected_barcodes(
+                5, ['area', 'z'], lambda area, z: area > threshold, chunk_size=777)
+            assert_frame_equal(result, expected[expected.area > threshold],
+                               check_exact=True)
+        with self.assertRaisesRegex(ValueError, 'boolean'):
+            db.get_selected_barcodes(5, ['area'], lambda area: area)
+        self.assertIsNone(db.get_selected_barcodes(5, ['missing'], lambda x: x))
+
+        # A new reader detects the layout even without the original parameters.
+        with pd.HDFStore(self.root / 'test' / '5.h5', 'r') as store:
+            table = barcodedb.compactbarcodes.CompactTable(store)
+            first, second = [group for group, _ in table.parts]
+            for name in ['fov', 'cell_index', 'z', 'global_z']:
+                key = table.fields[name][0]
+                self.assertEqual(first._f_get_child(key).shape, ())
+            trace = first._f_get_child(table.fields['intensity_0'][0])
+            self.assertTrue(trace.filters.bitshuffle)
+            self.assertFalse(first._f_get_child(table.fields['area'][0]).filters.bitshuffle)
+            self.assertNotIn('index', first)
+            self.assertIn('index', second)
+            for name in ['cell_index', 'z']:
+                self.assertEqual(second._f_get_child(table.fields[name][0]).shape, (8211,))
+        for reader in (db, self.db('test')):
+            blocks = list(reader.iter_barcode_columns(
+                5, ['area', 'min_distance'], chunk_size=6000))
+            self.assertEqual([len(b['area']) for b in blocks], [6000, 6000, 4422])
+            for c in blocks[0]:
+                np.testing.assert_array_equal(np.concatenate([b[c] for b in blocks]),
+                                              expected[c])
+        db.empty_database(5)
+        self.assertFalse((self.root / 'test' / '5.h5.threshold').exists())
+        self.assertTrue(db.get_barcodes(5).empty)
+
+    def test_compact_float_bits_and_index(self):
+        frame = _plane(size=9)
+        frame.index = pd.RangeIndex(1000, 1009, name='spot')
+        frame['z'] = np.float32(-0.)
+        frame['global_z'] = np.float32(0.)
+        frame.loc[1001, 'global_z'] = -0.
+        db = self.db('test', barcode_write_backend='compact', barcode_complevel=0)
+        db.write_barcodes(frame, 5)
+        result = db.get_barcodes(5)
+        self.assertEqual(result.index.name, 'spot')
+        np.testing.assert_array_equal(result.index, frame.index)
+        for c in ['z', 'global_z']:
+            self.assertEqual(result[c].to_numpy().tobytes(),
+                             frame[c].to_numpy(dtype='f4').tobytes())
+        with self.assertRaisesRegex(ValueError, 'schema'):
+            db.write_barcodes(frame.assign(extra=1), 5)
+        assert_frame_equal(db.get_barcodes(5), result, check_exact=True)
+
+    def test_compact_partial_append_is_not_visible(self):
+        db = self.db('test', barcode_write_backend='compact')
+        frame = _plane(size=57)
+        db.write_barcodes(frame, 5)
+        expected = db.get_barcodes(5)
+        with patch.object(barcodedb.compactbarcodes, '_write_array',
+                          side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                db.write_barcodes(frame, 5)
+        assert_frame_equal(db.get_barcodes(5), expected, check_exact=True)
+        db.write_barcodes(frame, 5)
+        assert_frame_equal(db.get_barcodes(5), pd.concat([expected, expected]),
+                           check_exact=True)
+
+    def test_compact_resume_keeps_existing_layout(self):
+        for first, second in [('compact', 'batched'), ('batched', 'compact')]:
+            for z, backend in enumerate([first, second]):
+                self.db(first, barcode_write_backend=backend).write_barcodes(_plane(z), 5)
+            with pd.HDFStore(self.root / first / '5.h5', 'r') as store:
+                self.assertEqual('barcodes' in store, first == 'batched')
+                self.assertEqual('merlin_barcodes' in store, first == 'compact')
+        assert_frame_equal(self.db('compact').get_barcodes(5),
+                           self.db('batched').get_barcodes(5), check_exact=True)
+
     def test_resume_in_both_directions(self):
         for z in (0, 1):
             data = _plane(z)

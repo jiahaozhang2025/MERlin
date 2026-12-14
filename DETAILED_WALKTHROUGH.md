@@ -193,6 +193,32 @@ labels with predicates such as `where="index == 200000"`. Those queries
 can scan the whole table without an index. Existing indexed tables retain
 their index when the batched writer appends rows.
 
+**`barcode_write_backend: compact`** (opt-in). The compact writer keeps
+one HDF5 file per field. Each append becomes a group under
+`/merlin_barcodes`, in append order. In sequential Decode, a group
+usually covers one z plane. Before writing `fov`, `z`, `global_z` and
+`cell_index`, the writer compares the stored bits of every value in
+that column. A constant becomes a scalar. For example, an unassigned
+cell index of −1 takes one scalar per batch. A column with multiple
+assignments stays a full array. A unit-step RangeIndex needs only a
+start and a count. Other row indices are stored explicitly, including
+repeated labels.
+
+Each varying column has its own compressed array. With Blosc LZ4,
+the optional per-bit intensity columns use bit shuffle. This rearranges
+bits before compression and preserves the original float32 values.
+Threshold can read its four columns directly. The pooled filter builds
+a mask from three columns, then gathers the surviving values one column
+at a time. Full reads restore column order, dtypes and row labels.
+
+Use the [compact settings](docs/analysis/standard.md#optional-compact-barcode-files)
+with readers that use the MERlin barcode database. The compact layout
+does not provide the pandas `barcodes` table. Appending to an existing
+file keeps its layout. Compact appends require dense numeric columns
+with a consistent schema and int64 row labels. The writer publishes a
+group after writing its arrays. A retry can discard an incomplete group
+without discarding earlier complete batches.
+
 ### Spatial preprocessing
 
 **`decode_row_strip_height: "auto"`** (default). Decode applies chromatic
@@ -420,6 +446,55 @@ selected the same 877,400 rows with identical retained values.
 These measurements exclude diagnostic image export, threshold fitting
 and filtering from Decode time. A new analysis can omit traces when it
 does not need per-bit values. Older saved tables are unchanged.
+
+**Compact storage.** The compact writer comparison used `6961e9f` as the batched baseline.
+We ran both versions in opposite orders on one core and 4 GiB per job.
+All four fields had a 15-column run without the threshold cache. The
+two dense fields also had a 37-column run with all per-bit intensities
+and the threshold cache. Compare writers within each row. The two sets
+of fields have different average numbers of calls.
+
+| Seconds per seven-plane field | Batched | Compact | Reduction |
+| --- | ---: | ---: | ---: |
+| Writing 15 columns | 0.80 | 0.66 | 16.7% |
+| Complete Decode, 15 columns | 14.92 | 14.67 | 1.7% |
+| Writing 37 columns with cache | 4.40 | 2.93 | 33.4% |
+| Complete Decode, 37 columns with cache | 21.41 | 20.05 | 6.4% |
+| Read four of 15 columns | 0.37 | 0.14 | 62.5% |
+| Read four of 37 columns | 1.38 | 0.20 | 85.6% |
+
+The 15-column writer took less time in 7 of 8 pairs and the 37-column
+writer took less time in all 4 pairs. Complete Decode took less time in
+6 of 8 and 4 of 4 pairs respectively. Filesystem load and time
+spent waiting for images varied across runs.
+
+The four-column reads scanned the primary files directly with the
+threshold cache bypassed. The compressed primary files shrank by
+3.4% for 15 columns and 5.5% for 37 columns.
+The two dense fields took 1.11 s to write with 15 columns in the batched
+layout and 0.84 s in compact. The two smaller fields averaged 0.48 s
+and 0.49 s respectively, with no clear speedup.
+
+Reading a few columns benefits from skipping the rest of each record.
+There are tradeoffs for workloads that need all columns. With traces,
+mean full read time rose from 1.67 to 1.87 s. Gathering the rows selected
+by the pooled filter took 1.48 s with batched storage and 1.68 s with
+compact. Mean peak Decode memory rose by about 98 MiB with traces.
+All Decode runs stayed below 2.9 GiB.
+
+To isolate the benefit of storing repeated values once, we replayed a
+single plane of 1,595,730 calls with the compact writer, alternating
+between compressed arrays and scalars for the four constant columns.
+Everything else stayed the same, including the implicit row index. Across
+eight pairs on temporary storage, mean write time fell from 99.7 to
+93.1 ms with 15 columns and from 247.8 to 239.0 ms with 37 columns.
+The file shrank by 101 KiB in both cases.
+
+Both repetitions preserved all 29,451,344 rows in the 15-column runs
+and all 21,804,360 rows in the 37-column runs, including row order,
+indices, dtypes and numeric bytes. The two dense fields gave identical
+blank and coding histograms and the same 877,400 selected calls
+at the saved pooled cutoff for the 5% target.
 
 ### Other decoding options
 
