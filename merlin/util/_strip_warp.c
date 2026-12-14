@@ -485,7 +485,7 @@ static PyObject *py_translate_strip(PyObject *self, PyObject *args) {
    the installed OpenCV accumulation order (checked by the caller). */
 typedef struct {
     float *data;
-    int start, column, rows, cols;
+    int start, column, rows, cols, stride;
     const float *low;
 } BandOutput;
 
@@ -517,7 +517,7 @@ static WIDE void vertical5(const float *ring, int y, int height, int width,
         if (r >= height) r = height - 1;
         rows[j] = ring + (size_t)(r % 5) * width + out->column;
     }
-    float *dst = out->data + (size_t)(y - out->start) * out->cols;
+    float *dst = out->data + (size_t)(y - out->start) * out->stride;
     for (int x = 0; x < out->cols; x += 16) {
         int left = out->cols - x;
         __mmask16 active = left >= 16 ? 0xffff : (1u << left) - 1;
@@ -532,47 +532,99 @@ static WIDE void vertical5(const float *ring, int y, int height, int width,
     }
 }
 
-static WIDE void highpass13(float *image, int height, int width, const float *weights,
-                            float *scratch, const BandOutput *out) {
+/* The 13 high-pass rows, one padded row and five low-pass rows occupy
+   28.6 KiB at this width. Keep the source and the rings close in cache. */
+#define FILTER_COLS 384
+
+static WIDE void horizontal13(const float *src, float *row, int width, const float *k) {
+    int x = 0;
+    for (; x <= width - 128; x += 128) {
+        /* Eight independent vectors preserve OpenCV's left-to-right
+           accumulation. Alternate direct loads and shifts of neighboring
+           vectors to reduce loads that cross cache lines. Each side of
+           src has at least one readable vector, including at the edges. */
+        __m512 sum[8] = {0};
+        __m512i pixels[10];
+        for (int i = 0; i < 10; i++)
+            pixels[i] = _mm512_loadu_si512(src + x + (i - 1) * 16);
+        /* The shift count must be an immediate. */
+#define LOAD_TAP(j) do { \
+    for (int i = 0; i < 8; i++) { \
+        __m512 v = _mm512_loadu_ps(src + x + i * 16 + (j) - 6); \
+        sum[i] = _mm512_fmadd_ps(v, _mm512_set1_ps(k[j]), sum[i]); \
+    } \
+} while (0)
+#define SHIFT_TAP(j) do { \
+    for (int i = 0; i < 8; i++) { \
+        int a = i + ((j) > 6); \
+        __m512i v = _mm512_alignr_epi32(pixels[a + 1], pixels[a], ((j) + 10) % 16); \
+        sum[i] = _mm512_fmadd_ps(_mm512_castsi512_ps(v), _mm512_set1_ps(k[j]), sum[i]); \
+    } \
+} while (0)
+        LOAD_TAP(0);  SHIFT_TAP(1);
+        LOAD_TAP(2);  SHIFT_TAP(3);
+        LOAD_TAP(4);  SHIFT_TAP(5);
+        LOAD_TAP(6);  SHIFT_TAP(7);
+        LOAD_TAP(8);  SHIFT_TAP(9);
+        LOAD_TAP(10); SHIFT_TAP(11);
+        LOAD_TAP(12);
+#undef SHIFT_TAP
+#undef LOAD_TAP
+        for (int i = 0; i < 8; i++) _mm512_storeu_ps(row + x + i * 16, sum[i]);
+    }
+    for (; x < width; x += 16) {
+        __m512 sum = _mm512_setzero_ps();
+        for (int j = 0; j < 13; j++) {
+            sum = _mm512_fmadd_ps(_mm512_loadu_ps(src + x + j - 6),
+                                  _mm512_set1_ps(k[j]), sum);
+        }
+        _mm512_storeu_ps(row + x, sum);
+    }
+}
+
+KERNEL WIDE void residual13(const float **rows, const float *source, float *dst,
+                            int x, int vectors, const float *k, int clip) {
+    __m512 sum[4];
+    for (int i = 0; i < vectors; i++) {
+        sum[i] = _mm512_mul_ps(_mm512_loadu_ps(rows[6] + x + 16 * i), _mm512_set1_ps(k[6]));
+    }
+    for (int j = 1; j <= 6; j++) {
+        for (int i = 0; i < vectors; i++) {
+            int col = x + 16 * i;
+            __m512 pair = _mm512_add_ps(_mm512_loadu_ps(rows[6 - j] + col),
+                                        _mm512_loadu_ps(rows[6 + j] + col));
+            sum[i] = _mm512_fmadd_ps(pair, _mm512_set1_ps(k[6 + j]), sum[i]);
+        }
+    }
+    for (int i = 0; i < vectors; i++) {
+        int col = x + 16 * i;
+        __m512 v = _mm512_sub_ps(_mm512_loadu_ps(source + col), sum[i]);
+        _mm512_storeu_ps(dst + col, clip ? rectify(v) : v);
+    }
+}
+
+static WIDE void filter_tile(float *image, int height, int pitch, int left, int width,
+                             const float *weights, float *scratch, const BandOutput *out) {
     float *padded = scratch + (size_t)13 * width + 16;
     float *ring = padded + width + 16;
     const int blur = out->low != NULL;
     for (int y = -6; y < height; y++) {
         int next = y + 6;
         if (next < height) {
-            const float *source = image + (size_t)next * width;
+            const float *source = image + (size_t)next * pitch;
             float *row = scratch + (size_t)(next % 13) * width;
-            for (int j = 1; j <= 6; j++) {
-                padded[-j] = source[0];
-                padded[width - 1 + j] = source[width - 1];
+            /* Interior tiles read the halo straight from the original row.
+               Only true image boundaries use replicated pixels. */
+            if (left == 0 || left + width == pitch) {
+                __m512 before = left ? _mm512_loadu_ps(source - 16) : _mm512_set1_ps(source[0]);
+                __m512 after = left + width < pitch ? _mm512_loadu_ps(source + width) :
+                                                     _mm512_set1_ps(source[width - 1]);
+                _mm512_storeu_ps(padded - 16, before);
+                memcpy(padded, source, width * sizeof(float));
+                _mm512_storeu_ps(padded + width, after);
+                source = padded;
             }
-            memcpy(padded, source, width * sizeof(float));
-            int x = 0;
-            /* Independent accumulators retain left-to-right rounding at
-               each pixel while the CPU works on four vectors at a time. */
-            for (; x <= width - 64; x += 64) {
-                __m512 a = _mm512_setzero_ps(), b = a, c = a, d = a;
-                for (int j = 0; j < 13; j++) {
-                    const float *p = padded + x + j - 6;
-                    const __m512 k = _mm512_set1_ps(weights[j]);
-                    a = _mm512_fmadd_ps(_mm512_loadu_ps(p), k, a);
-                    b = _mm512_fmadd_ps(_mm512_loadu_ps(p + 16), k, b);
-                    c = _mm512_fmadd_ps(_mm512_loadu_ps(p + 32), k, c);
-                    d = _mm512_fmadd_ps(_mm512_loadu_ps(p + 48), k, d);
-                }
-                _mm512_storeu_ps(row + x, a);
-                _mm512_storeu_ps(row + x + 16, b);
-                _mm512_storeu_ps(row + x + 32, c);
-                _mm512_storeu_ps(row + x + 48, d);
-            }
-            for (; x < width; x += 16) {
-                __m512 sum = _mm512_setzero_ps();
-                for (int j = 0; j < 13; j++) {
-                    sum = _mm512_fmadd_ps(_mm512_loadu_ps(padded + x + j - 6),
-                                          _mm512_set1_ps(weights[j]), sum);
-                }
-                _mm512_storeu_ps(row + x, sum);
-            }
+            horizontal13(source, row, width, weights);
         }
         if (y < 0) continue;
         const int emit = y >= out->start && y < out->start + out->rows;
@@ -584,24 +636,18 @@ static WIDE void highpass13(float *image, int height, int width, const float *we
             if (r >= height) r = height - 1;
             rows[j] = scratch + (size_t)(r % 13) * width;
         }
-        float *source = image + (size_t)y * width;
+        float *source = image + (size_t)y * pitch;
         float *dst = source;
         if (out->data) {
             dst = blur || out->cols != width ? padded :
-                  out->data + (size_t)(y - out->start) * width;
+                  out->data + (size_t)(y - out->start) * out->stride;
         }
-        for (int x = 0; x < width; x += 16) {
-            __m512 sum = _mm512_mul_ps(_mm512_loadu_ps(rows[6] + x),
-                                        _mm512_set1_ps(weights[6]));
-            for (int j = 1; j <= 6; j++) {
-                __m512 pair = _mm512_add_ps(_mm512_loadu_ps(rows[6 - j] + x),
-                                            _mm512_loadu_ps(rows[6 + j] + x));
-                sum = _mm512_fmadd_ps(pair, _mm512_set1_ps(weights[6 + j]), sum);
-            }
-            __m512 v = _mm512_sub_ps(_mm512_loadu_ps(source + x), sum);
-            if (out->data && !blur) v = rectify(v);
-            _mm512_storeu_ps(dst + x, v);
-        }
+        int x = 0;
+        const int clip = out->data && !blur;
+        for (; x <= width - 64; x += 64)
+            residual13(rows, source, dst, x, 4, weights, clip);
+        for (; x < width; x += 16)
+            residual13(rows, source, dst, x, 1, weights, clip);
         if (blur) {
             padded[-2] = padded[-1] = padded[0];
             padded[width + 1] = padded[width] = padded[width - 1];
@@ -609,7 +655,7 @@ static WIDE void highpass13(float *image, int height, int width, const float *we
             if (y - 2 >= out->start && y - 2 < out->start + out->rows)
                 vertical5(ring, y - 2, height, width, out);
         } else if (out->data && out->cols != width) {
-            memcpy(out->data + (size_t)(y - out->start) * out->cols,
+            memcpy(out->data + (size_t)(y - out->start) * out->stride,
                    padded + out->column, out->cols * sizeof(float));
         }
     }
@@ -618,6 +664,31 @@ static WIDE void highpass13(float *image, int height, int width, const float *we
             if (y >= out->start && y < out->start + out->rows)
                 vertical5(ring, y, height, width, out);
         }
+    }
+}
+
+static WIDE void highpass13(float *image, int height, int width, int tile_width,
+                            const float *weights, float *scratch, const BandOutput *out) {
+    if (tile_width == width) {
+        /* In-place filtering needs the original neighbors across the row. */
+        filter_tile(image, height, width, 0, width, weights, scratch, out);
+        return;
+    }
+    /* Only the 5-tap blur needs residuals beyond an output tile. Overlap
+       the input tiles by whole vectors and write each output exactly once. */
+    const int radius = out->low ? 2 : 0;
+    const int end = out->column + out->cols;
+    for (int x = out->column; x < end; ) {
+        int left = x < radius ? 0 : (x - radius) & ~15;
+        int cols = width - left < tile_width ? width - left : tile_width;
+        int stop = left + cols == width ? width : left + cols - radius;
+        if (stop > end) stop = end;
+        BandOutput tile = *out;
+        tile.data += x - out->column;
+        tile.column = x - left;
+        tile.cols = stop - x;
+        filter_tile(image + left, height, width, left, cols, weights, scratch, &tile);
+        x = stop;
     }
 }
 
@@ -655,15 +726,24 @@ static PyObject *filter_rows(PyObject *args, int band) {
     }
     out.low = blur ? views[2].buf : NULL;
     out.data = band ? views[dest].buf : NULL;
-    float *scratch = PyMem_Malloc(((size_t)(blur ? 19 : 14) * width + 32) * sizeof(float));
-    if (!scratch) {
+    out.stride = out.cols;
+    /* Tiling re-reads neighboring columns after writing each tile.
+       Preserve full-row processing for in-place and overlapping buffers. */
+    const uintptr_t src = (uintptr_t)views[1].buf, dst = (uintptr_t)out.data;
+    const int separate = band && (dst >= src + views[1].len || src >= dst + bytes);
+    const int cols = separate && width > FILTER_COLS ? FILTER_COLS : width;
+    /* Align the row rings to a cache line. Each row is a multiple of 16 floats. */
+    size_t bytes_needed = ((size_t)(blur ? 19 : 14) * cols + 32) * sizeof(float);
+    void *allocation = PyMem_Malloc(bytes_needed + 63);
+    if (!allocation) {
         release_buffers(views, 4);
         return PyErr_NoMemory();
     }
+    float *scratch = (float *)(((uintptr_t)allocation + 63) & ~(uintptr_t)63);
     Py_BEGIN_ALLOW_THREADS
-    highpass13(views[1].buf, height, width, views[0].buf, scratch, &out);
+    highpass13(views[1].buf, height, width, cols, views[0].buf, scratch, &out);
     Py_END_ALLOW_THREADS
-    PyMem_Free(scratch);
+    PyMem_Free(allocation);
     release_buffers(views, 4);
     Py_RETURN_NONE;
 }

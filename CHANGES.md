@@ -19,6 +19,10 @@ major change was made.
     rows directly into round translation. Both bilinear interpolations
     retain double precision. Ambiguous clipping uses the full corrected
     frame. Rebuild the native extension to enable this automatically.
+  - On supported AVX-512 CPUs, the Gaussian filter processes up to 384
+    columns at a time when writing a decoder band. Smaller row buffers
+    and reuse of neighboring pixels reduce memory traffic. The OpenCV
+    rounding checks and fallback still apply. No new settings are needed.
   - `decode_read_threads` defaults to 4. A sequential strip run reads ahead
     from local DAX files, with at most one extra raw plane in flight.
     Setting this to 0 disables read-ahead.

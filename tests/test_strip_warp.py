@@ -255,6 +255,49 @@ class StripWarpTest(unittest.TestCase):
                     np.testing.assert_array_equal(result.view('u4'), expected[region].view('u4'))
                     self.assertTrue(np.all(target[[0, 2]] == -1))
 
+    def test_gaussian_tiles_preserve_neighbors_and_crop_edges(self):
+        from types import SimpleNamespace
+        import cv2
+        rng = np.random.default_rng(535)
+        for width in (368, 384, 400, 752, 768, 784, 1152, 3200):
+            # Offset the input and output to exercise unaligned camera buffers.
+            source = rng.uniform(0, 512, 19 * width + 1).astype('f4')[1:].reshape(19, width)
+            for x in (0, 380, 382, 383, 384, 385, 750, 752, 768, width - 1):
+                if x < width:
+                    source[::3, x] = 65535
+            original = source.copy()
+            high = source - cv2.GaussianBlur(source, (13, 13), 3, borderType=cv2.BORDER_REPLICATE)
+            for low in (0, 1):
+                task = SimpleNamespace(_highPassSigma=3, _lowPassSigma=low,
+                                       _highPassClip=True, _clipStage='lowpass')
+                expected = (cv2.GaussianBlur(high, (5, 5), 1, borderType=cv2.BORDER_REPLICATE)
+                            if low else high)
+                expected = np.maximum(expected, 0)
+                for left, right in ((0, width), (3, width - 1), (99, width - 41),
+                                    (width - 1, width), (381, 385), (382, 383), (383, 389)):
+                    if right > width:
+                        continue
+                    with self.subTest(width=width, low=low, left=left, right=right):
+                        region = (slice(1, 18), slice(left, right))
+                        ref = expected[region]
+                        guard = np.full(ref.size + 2, -1, dtype='f4')
+                        out = guard[1:-1].reshape(ref.shape)
+                        stripdecode._filter_strip(task, original.copy(), region=region, out=out)
+                        self.assertEqual(out.tobytes(), ref.tobytes())
+                        np.testing.assert_array_equal(guard[[0, -1]], -1)
+                        # Check the native band directly when the local OpenCV
+                        # arithmetic is compatible, including a shared buffer.
+                        weights = stripdecode._highpass13_weights(width, cv2.useOptimized())
+                        out.fill(-1)
+                        if weights is not None and stripdecode._filter_band(
+                                task, source, weights, region, out):
+                            self.assertEqual(out.tobytes(), ref.tobytes())
+                            self.assertEqual(source.tobytes(), original.tobytes())
+                inplace = original.copy()
+                stripdecode._filter_strip(task, inplace, region=(slice(None), slice(None)),
+                                          out=inplace)
+                self.assertEqual(inplace.tobytes(), expected.tobytes())
+
     def test_band_rejects_invalid_output_buffers(self):
         native = stripdecode._strip_warp
         if not hasattr(native, 'filter_band'):

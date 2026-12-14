@@ -221,6 +221,22 @@ the existing filter sequence. Decode reuses the band allocation after
 copying each strip's results into the plane. These optimizations require
 no new analysis parameters.
 
+Within a strip, the native Gaussian filter works on up to 384 columns at
+a time when writing to a separate output band. At width 3,200, the
+scratch space for both blurs drops from about 238 KiB to 29 KiB. The
+active rows can fit in the CPU's first-level cache. Interior tiles
+read the original six neighboring pixels on either side for the 13-tap
+blur. Only the image edges replicate pixels. For the 5-tap blur, tiles
+overlap enough to include two neighboring residuals on each side. Each
+output column is written once. In-place filtering keeps full-width rows
+so that later tiles cannot read pixels already changed by the filter.
+
+The horizontal 13-tap pass evaluates eight independent vectors at a
+time. It alternates loading pixels directly and shifting neighboring
+vectors already in registers. The vertical pass processes four vectors
+together. These changes keep the per-pixel arithmetic order checked
+against OpenCV. Rebuild the native extension to pick up the new kernels.
+
 ### Verification on complete fields
 
 Four fields of 3,200 × 3,200 pixels, each with 22 readouts and seven z
@@ -253,6 +269,24 @@ runs were faster. Timing varies with file caching and node load. Both
 passes matched all 28 planes of float32 decoder inputs and all 29,451,344
 barcode rows, including the saved traces. The four cached threshold
 columns also matched their source tables.
+
+The Gaussian filter comparison used `5b744ac` as the baseline, with
+streaming correction enabled in both versions. We repeated the same
+four-field protocol on an AVX-512 node, reversing the order for each
+field. Two fields used the sigma-3 high-pass alone and two added a
+sigma-1 low-pass. Compare times within this benchmark because CPU load
+and filesystem caching can vary between runs.
+
+| Measure per field | `5b744ac` | Tiled Gaussian | Reduction |
+| --- | ---: | ---: | ---: |
+| Gaussian filters and clipping with raw images in memory | 3.08 s | 1.90 s | 38.3% |
+| Spatial preprocessing during Decode | 7.84 s | 6.75 s | 14.0% |
+| Complete Decode through barcode writing | 18.85 s | 17.75 s | 5.8% |
+
+All eight complete runs were faster. Mean peak process memory was similar
+at 2,548 and 2,555 MiB. Both repetitions matched the filtered decoder inputs
+and saved barcode rows bit for bit, including the optional intensity traces.
+The cached threshold columns matched the corresponding barcode tables.
 
 ### Other decoding options
 
