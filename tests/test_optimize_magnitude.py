@@ -72,6 +72,14 @@ class OptimizeMagnitudeParameterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self._init(optimize_magnitude_threshold=bad)
 
+    def test_read_thread_count(self):
+        self.assertEqual(self._init()[0].parameters['optimize_read_threads'], 0)
+        self.assertEqual(self._init(optimize_read_threads=4)[0].parameters[
+            'optimize_read_threads'], 4)
+        for bad in (-1, True, '4', 2.5):
+            with self.assertRaisesRegex(ValueError, 'optimize_read_threads'):
+                self._init(optimize_read_threads=bad)
+
 
 class DecodePassUsesItTests(unittest.TestCase):
     """The threshold reaches decode_pixels in both optimize classes: checked

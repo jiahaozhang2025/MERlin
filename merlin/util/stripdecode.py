@@ -12,6 +12,11 @@ try:
 except ImportError:
     _strip_warp = None
 
+try:
+    from merlin.util import _spot_fit
+except ImportError:
+    _spot_fit = None
+
 
 class UnsupportedStripInput(ValueError):
     """The recipe or source requires full-plane preprocessing."""
@@ -110,6 +115,7 @@ class _Translation:
         self.image = _camera_copy(image)
         self.height, self.width = image.shape
         dx, dy = matrix[:2, 2]
+        self.shift = (float(dx), float(dy))
         self.identity = dx == 0 and dy == 0
         if self.identity:
             return
@@ -164,6 +170,16 @@ class _Translation:
         return values.astype(self.image.dtype, copy=False)
 
 
+@lru_cache(maxsize=1)
+def _matching_fit_arithmetic():
+    """Check the compiler's reduction order against this NumPy build."""
+    from merlin.util import registration
+    windows = np.random.default_rng(74).normal(size=(24, 6, 6))
+    xy = np.column_stack((np.full(24, 2), 6 * np.arange(24) + 2)).astype(np.int32)
+    result = _spot_fit.centers(windows.reshape(-1, 6), xy, 0., 0., 0., 0.)
+    return result == registration.radial_centers(windows).tobytes()
+
+
 class RegisteredPlane:
     """Hold the corrected channels and translation plans for one plane."""
 
@@ -181,6 +197,30 @@ class RegisteredPlane:
             keep = channels == c
             out[keep] = self.plans[c].sample(rows[keep], cols[keep])
         return out
+
+    def refine(self, channels, x, y):
+        """Fit unfiltered windows, preserving the order of the on bits."""
+        from merlin.util import registration
+        result = np.empty((len(x), 2), dtype=np.float64)
+        if (_spot_fit is not None and _matching_fit_arithmetic()
+                and all(plan.image.flags.aligned for plan in self.plans)):
+            xy = np.column_stack((x, y)).astype(np.int32)
+            for c in np.unique(channels):
+                plan = self.plans[c]
+                bounds = (0., 0.) if plan.identity else (plan.minimum, plan.maximum)
+                keep = channels == c
+                fits = _spot_fit.centers(plan.image, xy[keep], *plan.shift, *bounds)
+                result[keep] = np.frombuffer(fits, np.float64).reshape(-1, 2)
+            fallback = ~np.isfinite(result).all(axis=1)
+        else:
+            fallback = np.ones(len(x), dtype=bool)
+        if fallback.any():
+            delta = np.arange(-2, 4)
+            rows = y[fallback, None, None] + delta[:, None]
+            cols = x[fallback, None, None] + delta
+            windows = self.patches(channels[fallback], rows, cols)
+            result[fallback] = registration.radial_centers(windows)
+        return result
 
 
 def _check_preprocess(task, correction):

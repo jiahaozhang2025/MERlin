@@ -11,12 +11,14 @@ import pickle
 import os
 import time
 import warnings
+from contextlib import ExitStack
 
 from concurrent.futures import ThreadPoolExecutor
 
 from merlin.analysis import decode
 from merlin.core import analysistask
 from merlin.util import decoding
+from merlin.util import daxprefetch
 from merlin.util import registration
 from merlin.util import stripdecode
 from merlin.util import aberration
@@ -41,8 +43,12 @@ def _batch_chromatic_samples(codebook, bitColors, images, barcodes):
     xy = xy[keep]
     ids = barcodes['barcode_id'].to_numpy(dtype=int)[keep]
     unique, inverse = np.unique(ids, return_inverse=True)
-    words = np.array([codebook.get_barcode(i) for i in unique], dtype=bool).reshape(
-        len(unique), len(bitColors))
+    if type(codebook) is Codebook:
+        # Preserve .loc semantics for nonconsecutive barcode IDs.
+        words = codebook.get_data().loc[unique, codebook.get_bit_names()].to_numpy(dtype=bool)
+    else:
+        words = np.array([codebook.get_barcode(i) for i in unique], dtype=bool).reshape(
+            len(unique), len(bitColors))
     delta = np.arange(-2, 4)
     # Bound temporary gradients, including for codebooks with mixed weights.
     batch = max(1, 4096 // int(words.sum(axis=1).max(initial=1)))
@@ -52,13 +58,13 @@ def _batch_chromatic_samples(codebook, bitColors, images, barcodes):
         if not len(bits):
             continue
         x, y = xy[s][spots].astype(np.intp).T
-        rows = y[:, None, None] + delta[:, None]
-        cols = x[:, None, None] + delta
         if isinstance(images, stripdecode.RegisteredPlane):
-            windows = images.patches(bits, rows, cols)
+            refined = images.refine(bits, x, y)
         else:
+            rows = y[:, None, None] + delta[:, None]
+            cols = x[:, None, None] + delta
             windows = images[bits[:, None, None], rows, cols]
-        refined = registration.radial_centers(windows)
+            refined = registration.radial_centers(windows)
 
         # triu_indices enumerates the same ordered pairs as combinations.
         # Discard nonexistent pairs before gathering variable-weight words.
@@ -103,6 +109,9 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
 
         if self.parameters.setdefault('optimize_backend', 'auto') not in ('auto', 'legacy'):
             raise ValueError('optimize_backend must be auto or legacy')
+        threads = self.parameters.setdefault('optimize_read_threads', 0)
+        if isinstance(threads, bool) or not isinstance(threads, int) or threads < 0:
+            raise ValueError('optimize_read_threads must be a nonnegative integer')
 
         if 'distance_metric' not in self.parameters:
             self.parameters['distance_metric'] = 'dot_product'
@@ -614,10 +623,10 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
             decode.task_adaptive_margins(self, fov))
 
     def _refactors_and_barcodes(self, decoder, di, pm, npt, d, fov: int,
-                                zIndex: int, areaThreshold):
+                                zIndex: int, areaThreshold, *, cropped=False):
         """(refactors, backgrounds, barcodesSeen, barcodes) of one decoded
-        frame (di, pm, npt, d: the full-frame outputs of decode_pixels) under
-        scale_factor_region.
+        frame. With cropped=True the decoder has already selected the
+        calibration window, retaining its original coordinate offset.
 
         'full_frame': extract_refactors on the whole frame; the barcodes are
         the whole-frame components with centroid in the region, ends
@@ -644,12 +653,20 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
             raise ValueError(
                 'fov %d: nothing left to optimize on, crop bounds (rowStart, '
                 'rowEnd, colStart, colEnd) = %s' % (fov, (r0, r1, c0, c1)))
-        windowDi = di[r0:r1, c0:c1]
-        windowPm = pm[r0:r1, c0:c1]
-        windowNpt = npt[:, r0:r1, c0:c1]
+        if cropped:
+            if di.shape != (r1-r0, c1-c0):
+                raise ValueError('Decoded calibration window has the wrong shape')
+            windowDi, windowPm, windowNpt, windowD = di, pm, npt, d
+        else:
+            windowDi = di[r0:r1, c0:c1]
+            windowPm = pm[r0:r1, c0:c1]
+            windowNpt = npt[:, r0:r1, c0:c1]
+            windowD = d[r0:r1, c0:c1]
+        share = compact and areaThreshold == decoder.refactorAreaThreshold
         barcodes, labels = decoder.extract_barcodes_with_index(
-            windowDi, windowPm, windowNpt, d[r0:r1, c0:c1], fov, 0, zIndex,
+            windowDi, windowPm, None, windowD, fov, 0, zIndex,
             minimumArea=areaThreshold, outputLabels=True,
+            extractionBackend='grouped' if cropped else 'numpy',
             crop_offset=(c0, r0))
         edges = self._edge_margin_edges(fov)
         if len(barcodes) and any(edges):
@@ -659,12 +676,17 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                 self.parameters['adaptive_edge_margin'])
             if not keep.all():
                 dropped = barcodes['unique_id'].to_numpy()[~keep]
-                windowDi = windowDi.copy()      # a view of di: never write it
-                windowDi[np.isin(labels, dropped)] = -1
+                excluded = np.isin(labels, dropped)
+                if share:
+                    labels[excluded] = 0
+                else:
+                    windowDi = windowDi.copy()
+                    windowDi[excluded] = -1
                 barcodes = barcodes[keep]
         refactors, backgrounds, barcodesSeen = decoder.extract_refactors(
             windowDi, windowPm, windowNpt,
-            extractBackgrounds=extractBackgrounds, compact=compact)
+            extractBackgrounds=extractBackgrounds, compact=compact,
+            componentLabels=labels if share else None)
         return refactors, backgrounds, barcodesSeen, barcodes
 
     def _crop_record(self, fov: int) -> dict:
@@ -798,7 +820,83 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                 and p['distance_metric'] == 'dot_product' and not p['use_gpu']
                 and (p['tiling_factor'] or 0) <= 1)
 
+    def _fragment_groups(self, todo):
+        """Keep the multiplicity of draws, including in resumed iterations."""
+        p = self.parameters
+        if (type(self) is not OptimizeIteration or not self._use_accelerated_matching()
+                or p['write_decoded_images'] or p['use_segmentation_mask']
+                or p.get('resumable_z_decoding') or p['chromatic_on_preprocessed']
+                or not stripdecode.supports_preprocess(
+                    self.dataSet.load_analysis_task(p['preprocess_task']), None)):
+            return [[i] for i in todo]
+        groups = {}
+        for i in todo:
+            groups.setdefault(tuple(p['fov_index'][i]), []).append(i)
+        return list(groups.values())
+
+    def _repeat_fragment(self, source, target):
+        """Materialize a repeated draw from this worker's just-completed fit."""
+        db = self.get_barcode_database()
+        db.write_barcodes(db.get_barcodes(fov=source), fov=target)
+        for key in ('select_frame', 'previous_scale_factors', 'previous_backgrounds',
+                    'scale_refactors', 'background_refactors', 'barcode_counts'):
+            value = self.dataSet.load_numpy_analysis_result(
+                key, self.analysisName, resultIndex=source)
+            self.dataSet.save_numpy_analysis_result(
+                value, key, self.analysisName, resultIndex=target)
+        keys = ['previous_chromatic_corrections']
+        if (self.parameters['optimize_chromatic_correction']
+                and self.parameters['chromatic_from_fragments']):
+            keys.append('chromatic_samples')
+        for key in keys:
+            value = self.dataSet.load_pickle_analysis_result(
+                key, self.analysisName, resultIndex=source)
+            self.dataSet.save_pickle_analysis_result(
+                value, key, self.analysisName, resultIndex=target)
+
+    def _run_fragment_batch(self, groups):
+        """Run one worker's groups in order, retaining at most one raw plane."""
+        with ExitStack() as reads:
+            self._pending_reads = reads
+            try:
+                for pos, group in enumerate(groups):
+                    self._next_fragment = (groups[pos + 1][0]
+                                           if pos + 1 < len(groups) else None)
+                    self.run(group[0])
+                    for index in group[1:]:
+                        self._repeat_source = group[0]
+                        try:
+                            self.run(index)
+                        finally:
+                            self._repeat_source = None
+            finally:
+                self._pending_reads = self._raw_reader = self._next_fragment = None
+
+    def _prepare_plane(self, task, fov, z, correction):
+        threads = self.parameters['optimize_read_threads']
+        if not threads:
+            return stripdecode.prepare_plane(task, fov, z, correction)
+        # For a standalone fragment overlap file reads with per-bit warps.
+        # In a loop, also overlap the next draw with matching and fitting.
+        with ExitStack() as current:
+            reader = getattr(self, '_raw_reader', None)
+            if reader is None:
+                reader = current.enter_context(daxprefetch.prefetch(task, fov, [z], threads))
+            else:
+                current.enter_context(self._pending_reads.pop_all())
+                self._raw_reader = None
+            plane = stripdecode.prepare_plane(task, fov, z, correction, raw_reader=reader)
+        following = getattr(self, '_next_fragment', None)
+        if following is not None:
+            next_fov, next_z = self.parameters['fov_index'][following]
+            self._raw_reader = self._pending_reads.enter_context(
+                daxprefetch.prefetch(task, next_fov, [next_z], threads))
+        return plane
+
     def _run_analysis(self, fragmentIndex):
+        source = getattr(self, '_repeat_source', None)
+        if source is not None:
+            return self._repeat_fragment(source, fragmentIndex)
         started = time.perf_counter()
         preprocessTask = self.dataSet.load_analysis_task(
                 self.parameters['preprocess_task'])
@@ -840,9 +938,11 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         if self.parameters['use_segmentation_mask']:
             decodeMask = self.get_segmentation_mask(fovIndex, zIndex)
 
+        packed = None
+
         def match(images, rows):
             mask = None if decodeMask is None else decodeMask[rows]
-            return decoder.decode_pixels(
+            result = decoder.decode_pixels(
                 images, scaleFactors, backgrounds, decodeMask=mask, lowPassSigma=0,
                 tilingOverlap=self.parameters['tiling_overlap'],
                 tilingNumThreads=self.parameters['tiling_num_threads'],
@@ -853,24 +953,41 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                 useGpu=self.parameters['use_gpu'], tilingFactor=self.parameters['tiling_factor'],
                 dotProductBackend='sparse' if useFast else 'torch',
                 decodeChunkSize=2048 if useFast else 65536)
+            if packed is None:
+                return result
+            ids, magnitudes, traces, distances = result
+            packed.add(rows, ids, magnitudes, traces)
+            return ids, magnitudes, None, distances
 
         # Calibration normally uses unfiltered registered pixels. Keep the
         # corrected frames and sample only the small neighborhoods we need
         # once the spot centroids are known. A different warp or a request
         # for filtered pixels must use its own image source.
         prepared = None
+        crop = None
         if (useFast and not needFiltered
                 and stripdecode.supports_preprocess(preprocessTask, chromaticCorrector)):
             try:
-                prepared = stripdecode.prepare_plane(
+                prepared = self._prepare_plane(
                     preprocessTask, fovIndex, zIndex, chromaticCorrector)
             except stripdecode.UnsupportedStripInput:
                 pass  # Fall back before matching or writing any pixels.
         if prepared is not None:
+            if (self.parameters['scale_factor_region'] == 'crop'
+                    and not self.parameters['write_decoded_images'] and decodeMask is None):
+                crop = self._crop_bounds(fovIndex)
+                r0, r1, c0, c1 = crop
+                if not (0 <= r0 < r1 <= prepared.shape[1]
+                        and 0 <= c0 < c1 <= prepared.shape[2]):
+                    raise ValueError('Invalid calibration crop for field %s' % fovIndex)
+                if (r1-r0) * (c1-c0) < 2**31:
+                    packed = decoding.CalibrationTraces(prepared.shape[0], r1-r0, c1-c0)
             t1 = time.perf_counter()
             (di, pm, npt, d), spatial = stripdecode.decode_plane(
                 preprocessTask, fovIndex, zIndex, chromaticCorrector,
-                None, 256, match, prepared=prepared)
+                crop, 256, match, prepared=prepared)
+            if packed is not None:
+                npt, packed = packed, None
             t1 += spatial
             if (not needSamples or prepared.shape[1] != prepared.shape[2]
                     or preprocessTask.parameters['warp_task'] != self.parameters['warp_task']):
@@ -891,7 +1008,8 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         self._save_crop_record(int(fovIndex))
         refactors, backgrounds, barcodesSeen, extracted = \
             self._refactors_and_barcodes(decoder, di, pm, npt, d,
-                                         int(fovIndex), zIndex, areaThreshold)
+                                         int(fovIndex), zIndex, areaThreshold,
+                                         cropped=crop is not None)
 
         del npt
         t3 = time.perf_counter()
@@ -2242,9 +2360,8 @@ def _init_loop_worker(dataSetName, dataHome, analysisHome):
         dataSetName, dataHome=dataHome, analysisHome=analysisHome)
 
 
-def _run_loop_fragment(taskName, fragmentIndex):
-    _loopWorkerDataSet.load_analysis_task(taskName).run(fragmentIndex)
-    return fragmentIndex
+def _run_loop_batch(taskName, groups):
+    _loopWorkerDataSet.load_analysis_task(taskName)._run_fragment_batch(groups)
 
 
 class OptimizeLoop(analysistask.AnalysisTask):
@@ -2426,14 +2543,14 @@ class OptimizeLoop(analysistask.AnalysisTask):
                           'worker(s)' % (self.analysisName, i + 1,
                                          len(self._iterationNames), name,
                                          len(todo), workers), flush=True)
+                    groups = task._fragment_groups(todo)
                     if workers <= 1:
-                        for f in todo:
-                            task.run(f)
+                        task._run_fragment_batch(groups)
                     else:
                         if pool is None:
                             pool = self._start_pool(workers)
-                        futures = [pool.submit(_run_loop_fragment, name, f)
-                                   for f in todo]
+                        futures = [pool.submit(_run_loop_batch, name, groups[w::workers])
+                                   for w in range(min(workers, len(groups)))]
                         for future in futures:
                             future.result()
                     if not task.is_complete():

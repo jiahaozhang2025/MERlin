@@ -66,11 +66,18 @@ workers parallelize fragments within an iteration.
 
 [Optimize](../../DETAILED_WALKTHROUGH.md#optimize) uses
 `"optimize_backend": "auto"` by default. With compatible native extensions,
-this example reads each bit once per fragment and reuses the registered
-raw pixels for chromatic calibration. Keep `chromatic_on_preprocessed`
-off to preserve that calibration. To reproduce the previous execution
+this example reads each bit once per distinct field and z plane in a
+round and reuses the registered raw pixels for chromatic calibration.
+Keep `chromatic_on_preprocessed` off to preserve that calibration.
+To reproduce the previous execution
 path, set `"optimize_backend": "legacy"` in the Optimize parameters.
 Full-plane fallbacks and larger acquisitions can exceed 4 GiB per worker.
+
+Optimize uses synchronous reads by default. On slow local DAX storage,
+try `"optimize_read_threads": 4` in the Optimize parameters. Each worker
+can then load one upcoming plane while processing the current one.
+Measure the effect on elapsed time and peak memory. TIFFs use the standard
+reader. The number of read threads is independent of `num_workers`.
 
 The [accelerated Decode defaults](../../DETAILED_WALKTHROUGH.md#decode)
 select compatible strip processing and DAX read-ahead automatically.

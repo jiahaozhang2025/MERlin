@@ -109,4 +109,123 @@ class OptimizeAccelerationTest(unittest.TestCase):
                     result = decoder.extract_refactors(*args, extractBackgrounds=bg, compact=True)
                     for actual, expected in zip(result, reference):
                         np.testing.assert_array_equal(actual, expected)
+                    ids, mag, dense = args
+                    packed = decoding.CalibrationTraces(4, *ids.shape)
+                    for row in range(0, len(ids), 6):
+                        band = slice(row, row + 6)
+                        packed.add(band, ids[band], mag[band], dense[:, band])
+                    self.assertEqual(packed.next, 1 + np.count_nonzero(ids >= 0))
+                    actual = decoder.extract_refactors(ids, mag, packed, extractBackgrounds=bg)
+                    for value, expected in zip(actual, reference):
+                        np.testing.assert_array_equal(value, expected)
         np.testing.assert_array_equal(traces, original)
+
+    def test_fused_windows_match_original_pixels_and_fits(self):
+        rng = np.random.default_rng(51)
+        sources = [rng.integers(50, 5000, (45, 51), dtype=np.uint16),
+                   rng.normal(size=(45, 51)), np.ones((45, 51), dtype=np.uint16)]
+        shifts = [(0.3, -1.8), (-1.6, 2.25), (0, 0)]
+        plans = [stripdecode._Translation(frame[:, ::-1],
+                 transform.SimilarityTransform(translation=shift))
+                 for frame, shift in zip(sources, shifts)]
+        plane = stripdecode.RegisteredPlane(plans)
+        bits = np.array([1, 0, 1, 2] * 40)
+        x = rng.integers(2, 48, len(bits))
+        y = rng.integers(2, 42, len(bits))
+        x[:2], y[:2] = (2, 47), (2, 41)
+        delta = np.arange(-2, 4)
+        patches = plane.patches(bits, y[:, None, None] + delta[:, None],
+                                x[:, None, None] + delta)
+        expected = registration.radial_centers(patches)
+        actual = plane.refine(bits, x, y)
+        np.testing.assert_array_equal(actual, expected)
+        with mock.patch.object(stripdecode, '_spot_fit', None):
+            np.testing.assert_array_equal(plane.refine(bits, x, y), expected)
+
+    @unittest.skipIf(stripdecode._spot_fit is None, 'requires optional fit extension')
+    def test_native_fit_checks_buffers_and_window_bounds(self):
+        img = np.ones((9, 10), dtype=np.uint16)
+        coords = np.array([[3, 3]], dtype=np.int32)
+        op = stripdecode._spot_fit.centers
+        for source, xy in [(img.astype(np.float32), coords), (img, coords.astype(np.int64)),
+                           (img, coords.ravel()), (img, coords - 2), (img, coords + 3),
+                           (img[:, ::-1], coords)]:
+            with self.assertRaises((ValueError, BufferError)):
+                op(source, xy, 0., 0., 0., 0.)
+        with self.assertRaises(ValueError):
+            op(img, coords, np.inf, 0., 0., 1.)
+        self.assertEqual(op(img, coords[:0], 0., 0., 0., 0.), b'')
+
+    def test_codebook_lookup_handles_nonconsecutive_ids(self):
+        book = object.__new__(optimize.Codebook)
+        book._data = pd.DataFrame({'r1': [1, 0], 'r2': [1, 1], 'r3': [0, 1]},
+                                  index=[21, 4])
+        spots = pd.DataFrame({'barcode_id': [4, 21, 4],
+                              'x': [14., 16., 18.], 'y': [13., 15., 19.]})
+        images = np.random.default_rng(42).normal(size=(3, 32, 32))
+        colors = ['a', 'b', 'a']
+        other = SimpleNamespace(get_barcode=book.get_barcode)
+        expected = optimize._batch_chromatic_samples(other, colors, images, spots)
+        with mock.patch.object(book, 'get_barcode', side_effect=AssertionError):
+            result = optimize._batch_chromatic_samples(book, colors, images, spots)
+        for a, pairs in result.items():
+            for b, pair in pairs.items():
+                np.testing.assert_array_equal(pair, expected[a][b])
+
+    def test_pending_draws_only_and_duplicate_weight(self):
+        task = object.__new__(optimize.OptimizeIteration)
+        task.dataSet = mock.Mock()
+        task.parameters = dict(fov_index=[[2, 1], [2, 1], [2, 0], [1, 1], [2, 1]],
+                               preprocess_task='Pre', write_decoded_images=False,
+                               use_segmentation_mask=False, chromatic_on_preprocessed=False)
+        task._use_accelerated_matching = lambda: True
+        with mock.patch.object(stripdecode, 'supports_preprocess', return_value=True):
+            groups = task._fragment_groups([1, 2, 3, 4])
+            self.assertEqual(groups, [[1, 4], [2], [3]])
+            task.parameters['write_decoded_images'] = True
+            self.assertEqual(task._fragment_groups([1, 4]), [[1], [4]])
+        calls = []
+        task.run = lambda i: calls.append((i, getattr(task, '_repeat_source', None)))
+        task._run_fragment_batch(groups)
+        self.assertEqual(calls, [(1, None), (4, 1), (2, None), (3, None)])
+        self.assertIsNone(task._pending_reads)
+
+    def test_read_ahead_is_one_plane_and_closes_on_failure(self):
+        from contextlib import contextmanager
+        task = object.__new__(optimize.OptimizeIteration)
+        task.parameters = dict(fov_index=[[4, 0], [3, 2], [2, 0]],
+                               optimize_read_threads=2)
+        events = []
+
+        @contextmanager
+        def prefetch(pre, fov, zs, threads):
+            self.assertEqual(threads, 2)
+            events.append(('open', fov))
+            try:
+                yield (fov, zs[0])
+            finally:
+                events.append(('close', fov))
+
+        def prepare(pre, fov, z, correction, raw_reader):
+            self.assertEqual(raw_reader, (fov, z))
+            events.append(('use', fov))
+
+        def run(i):
+            f, z = task.parameters['fov_index'][i]
+            task._prepare_plane(None, f, z, None)
+            if i == 1:
+                raise RuntimeError('stop')
+
+        task.run = run
+        with mock.patch.object(optimize.daxprefetch, 'prefetch', prefetch), \
+                mock.patch.object(stripdecode, 'prepare_plane', prepare):
+            with self.assertRaisesRegex(RuntimeError, 'stop'):
+                task._run_fragment_batch([[0], [1], [2]])
+        self.assertEqual(events, [('open', 4), ('use', 4), ('close', 4),
+                                  ('open', 3), ('use', 3), ('close', 3),
+                                  ('open', 2), ('close', 2)])
+        self.assertIsNone(task._raw_reader)
+        task.parameters['optimize_read_threads'] = 0
+        with mock.patch.object(stripdecode, 'prepare_plane') as plain:
+            task._prepare_plane(None, 4, 0, None)
+            plain.assert_called_once_with(None, 4, 0, None)

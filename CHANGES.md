@@ -122,6 +122,16 @@ major change was made.
   sample registered raw neighborhoods from the same readouts, batch the
   radial fits and measure scale factors in groups of equally sized spot
   bounding boxes. Set it to `legacy` for the previous execution path.
+- With `scale_factor_region: "crop"`, compatible 2D fragments match only
+  pixels inside the calibration window, reuse spot labels, and retain
+  intensity traces for the fit. Segmentation masks, full-frame calibration
+  and diagnostic TIFFs keep full-frame matching.
+- `optimize_read_threads` defaults to 0 for synchronous reads. Set it to 4
+  to stage one upcoming DAX plane during matching and calibration.
+  Repeated draws within a round share work while retaining separate outputs
+  and their original weight in the calibration.
+- The optional `_spot_fit` extension samples and fits registered raw spot
+  windows. Singular fits use the scalar reference calculation.
 - Fragment timing now includes chromatic measurements and diagnostic TIFFs.
 - `finalize()`: Computes shared scale factors, backgrounds, barcode counts, and
   chromatic corrections once instead of repeating them in downstream tasks.

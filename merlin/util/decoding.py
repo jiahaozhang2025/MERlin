@@ -141,6 +141,33 @@ def _grouped_spot_statistics(labels, decoded, magnitudes, distances, traces, min
             np.frombuffer(stats, np.float32).reshape(4 + channels, -1))
 
 
+class CalibrationTraces:
+    """Retain only the pixel traces needed by the subsequent component fit.
+
+    Pixels discarded by matching contribute masked zeros to every rectangle.
+    Keep nonfinite magnitudes too, to preserve NaN propagation. A single
+    allocation bounds storage even for dense images. Only the used prefix
+    is written, so sparse planes avoid touching the remaining pages.
+    """
+    dtype = np.dtype(np.float32)
+
+    def __init__(self, bits, rows, cols):
+        self.index = np.zeros((rows, cols), dtype=np.int32)
+        self.values = np.empty((rows * cols + 1, bits), dtype=self.dtype)
+        self.values[0] = 0
+        self.next = 1
+
+    def __len__(self):
+        return self.values.shape[1]
+
+    def add(self, rows, decoded, magnitudes, traces):
+        keep = np.flatnonzero((decoded >= 0) | ~np.isfinite(magnitudes))
+        stop = self.next + len(keep)
+        self.index[rows].ravel()[keep] = np.arange(self.next, stop, dtype=np.int32)
+        self.values[self.next:stop] = traces.reshape(len(self), -1)[:, keep].T
+        self.next = stop
+
+
 def _component_traces(labels, decoded, magnitudes, traces, extractBackgrounds):
     """Compute regionprops' masked bounding-box measurements in small batches.
 
@@ -176,7 +203,11 @@ def _component_traces(labels, decoded, magnitudes, traces, extractBackgrounds):
             first = mask.argmax(axis=1)
             ids[index] = decoded[top + dy[first], left + dx[first]]
             mag = magnitudes[rows, cols] * mask
-            pixels = np.ascontiguousarray(traces[:, rows, cols])
+            if isinstance(traces, CalibrationTraces):
+                pixels = traces.values[traces.index[rows, cols]].transpose(2, 0, 1)
+            else:
+                pixels = traces[:, rows, cols]
+            pixels = np.ascontiguousarray(pixels)
             pixels *= mask
             pixels *= mag
             means[index] = pixels.mean(axis=2).T
@@ -981,7 +1012,7 @@ class PixelBasedDecoder(object):
 
     def extract_refactors(
             self, decodedImage, pixelMagnitudes, normalizedPixelTraces,
-            extractBackgrounds=False, *, compact=False
+            extractBackgrounds=False, *, compact=False, componentLabels=None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Calculate the scale factors that would result in the mean
         on bit intensity for each bit to be equal.
@@ -1001,6 +1032,8 @@ class PixelBasedDecoder(object):
             normalizedPixelTraces
             extractBackgrounds: Also estimate the off-bit backgrounds.
             compact: Batch float32 2D spot measurements by bounding box.
+            componentLabels: Optional labels already filtered with the same
+                area threshold and edge exclusions as the decoded region.
 
         Returns:
              a tuple containing an array of the scale factors, an array
@@ -1011,15 +1044,17 @@ class PixelBasedDecoder(object):
                 background array is all zeros.
         """
 
-        # make labels of the decoded image
-        # note the +1 to set the non decoded -1 pixels to zero for skimage
-        labels = measure.label(decodedImage + 1)
-        # remove small objects here to make regionprops quicker
-        labels = morphology.remove_small_objects(labels, 
-                                                min_size = self.refactorAreaThreshold)
+        labels = componentLabels
+        if labels is None:
+            labels = measure.label(decodedImage + 1)
+            labels = morphology.remove_small_objects(
+                labels, min_size=self.refactorAreaThreshold)
+        elif labels.shape != decodedImage.shape:
+            raise ValueError('Component labels and decoded image must have the same shape')
 
-        if (compact and decodedImage.ndim == 2 and normalizedPixelTraces.ndim == 3
-                and normalizedPixelTraces.dtype == pixelMagnitudes.dtype == np.float32):
+        packed = isinstance(normalizedPixelTraces, CalibrationTraces)
+        if packed or (compact and decodedImage.ndim == 2 and normalizedPixelTraces.ndim == 3
+                      and normalizedPixelTraces.dtype == pixelMagnitudes.dtype == np.float32):
             ids, means, minima = _component_traces(
                 labels, decodedImage, pixelMagnitudes, normalizedPixelTraces, extractBackgrounds)
             return self._aggregate_refactors(ids, means, minima)

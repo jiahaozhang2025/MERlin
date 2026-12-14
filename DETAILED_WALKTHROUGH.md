@@ -565,48 +565,68 @@ The scale factors saved on disk keep their original type.
 
 The standard 2D workflow loads each bit once. With the native warp
 extension and compatible local filters, Optimize decodes in 256-row
-bands and assembles the entire plane before labeling spots. A spot can
-therefore span a band boundary. Optimize retains the corrected frames
+bands and assembles the entire calibration region before labeling spots.
+A spot can therefore span a band boundary. Optimize retains the corrected frames
 and round translations until the spot positions are known. On square
 frames with the same warp task, it interpolates only the 6 by 6 raw
 neighborhoods needed for chromatic measurements. This avoids a second
 read and warp of the full stack. Incompatible settings keep the original
 image source, including any requested hot-pixel correction.
 
-The radial fits run in batches and use the scalar fit for singular
-gradients. Each color pair retains the original barcode and on-bit order.
-For float32 traces, grouping spot rectangles by size avoids stacking
-another copy of the full magnitude and trace images. The calculation
-keeps the zeros outside each component inside its rectangle, which
-affect both the mean and the optional background minimum.
+The codebook lookup gathers all required words at once. The optional
+`_spot_fit` extension combines raw pixel interpolation and radial fitting.
+It checks the reduction order against NumPy at runtime. Without a matching
+build, MERlin uses the batched Python calculation. Singular gradients use
+the reference fit. Each color pair retains the original barcode and on-bit
+order.
+
+**`optimize_read_threads`** defaults to 0 for synchronous reads. Set it
+to 4 to try read-ahead on local DAX data. Each worker then opens DAX
+files in parallel and reads the requested channels in file order.
+During an OptimizeLoop it can prepare the next field and z plane while
+the current fragment is being matched and measured. Only one upcoming
+raw plane is queued.
+Other formats, remote portals and incompatible preprocessing recipes
+keep the usual reader.
+
+**Repeated draws.** When the same field and z index are sampled twice
+in one eligible round, OptimizeLoop assigns both to the same worker.
+It materializes separate barcode tables, samples and refactors for
+every draw, so each retains its weight. The worker only reuses results
+it just computed in that batch. Each new round uses its own calibration.
 
 Fragment totals include setup, calibration, barcode output, chromatic
 measurements and optional TIFF writing. Earlier totals stopped after
 barcode writing. Compare complete fragment times when benchmarking.
 
-**Example timing.** On 3200 × 3200 images with 22 readouts and a
-252-word codebook, ten iterations of 12 fragments took 128 seconds with
-four workers, each allocated one CPU core and 4 GiB. This benchmark ran
-the fragment tasks and each iteration's finalizer, starting from saved
-registration transforms. It excludes worker startup and leaves Optimize
-TIFFs off as in [standard.json](docs/analysis/standard.json). The example
-JSON starts with one worker, so its elapsed time will differ.
+**Example timing.** On 3200 × 3200 DAX images with 22 readouts and a
+252-word codebook, ten iterations of 12 draws took 94.2 seconds, down
+from 128.5 seconds at `ac69855`. Four persistent workers each had one CPU
+core and 4 GiB. The benchmark started with saved registration transforms,
+ran the iteration tasks and finalizers in order and excluded worker startup
+and output verification. It left Optimize TIFFs off, as in
+[standard.json](docs/analysis/standard.json). That example uses one worker,
+so its elapsed time will differ. Shared storage and cache state also affect
+these timings.
 
-| Work per fragment | Mean seconds |
-| --- | ---: |
-| Read, register and filter | 1.76 |
-| Match pixels | 0.80 |
-| Measure scale factors and extract spots | 0.55 |
-| Measure chromatic samples | 0.63 |
-| Setup, output and remaining work | 0.13 |
-| Complete fragment | 3.88 |
+| Mean seconds per computed plane | ac69855 | Updated |
+| --- | ---: | ---: |
+| Read, register, filter and assemble bands | 1.80 | 1.51 |
+| Match pixels | 0.80 | 0.71 |
+| Measure scale factors and extract spots | 0.59 | 0.37 |
+| Measure chromatic samples | 0.64 | 0.15 |
+| Setup, output and remaining work | 0.14 | 0.15 |
+| Complete plane | 3.98 | 2.89 |
 
-Across all 120 fragments, the 2,575,418 saved barcode rows, 15,452,508
-chromatic sample pairs and all ten rounds of calibration matched the
-archived run exactly. On a separate fragment with TIFFs enabled, the
-original path exceeded 4 GiB. A control with memory-bounded matching
-and the original scalar position fits took 53.28 seconds. The automatic
-path took 4.04 seconds on that fragment, including TIFF output.
+Times include only the part of input latency visible to the worker.
+The updated run computed 112 planes and populated eight repeated draws,
+reading 2,464 frames in total. Peak worker RSS fell from 3,406 to
+2,263 MiB. Enabling four DAX readers took 94.3 seconds and raised peak
+RSS to 3,119 MiB. The timing difference was too small to justify that
+extra memory by default. All 120 saved fragment results, including 2,575,418 barcode
+rows, 15,452,508 chromatic sample pairs and all ten rounds of calibration,
+matched the archived run exactly. On a second acquisition with TIFF input,
+two single-worker rounds also matched across all 24 draws.
 
 **`finalize()`**. Each optimize iteration's scale factors, backgrounds,
 barcode counts and chromatic corrections used to be computed lazily, on the
@@ -630,14 +650,22 @@ registered raw intensities.
 **Crop region** (`scale_factor_region` `crop`). Decode applies the scale
 factors only inside each FOV's crop region, the per-codebook region (fixed
 crop per edge, widened by the adaptive margin) it decodes. Optimize now
-measures them on exactly those pixels. It still decodes the whole frame, but
-it cuts the decoded image to the region and labels the molecules inside it,
+measures them on exactly those pixels. On the standard 2D path, Optimize
+filters with a halo outside the crop and matches just its interior.
+Full-frame diagnostics and segmentation masks still require whole-frame
+matching. Optimize labels the molecules inside the region,
 as an image-space Decode does: a molecule on the edge keeps only its inside
 part, and molecules within `adaptive_edge_margin` of an edge the adaptive
 margin set are left out. The scale factors, backgrounds and barcode counts,
 the stored barcodes and the chromatic samples measured on them all come from
 what is left. A pixel's call depends on its own trace only, so this is what
 decoding the region alone would give.
+
+The scale calculation reuses the area-filtered spot labels after any
+edge exclusions. On the cropped strip path it retains the normalized
+traces of called pixels and a lookup table for the fit. Grouping spot
+rectangles by size preserves the zeros outside each component, including
+their contribution to the mean and the optional background minimum.
 
 Before, only the stored barcodes were taken from the region (by centroid,
 whole molecules, the last row and column included), and the scale factors,
