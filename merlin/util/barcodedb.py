@@ -193,8 +193,8 @@ def _numeric_barcodes(frame, types):
     return True
 
 
-def _record_layout(table, frame, types):
-    """Match actual HDF5 block names and column order, including on resume."""
+def _numeric_blocks(table):
+    """Map ordinary pandas numeric table blocks to their column names."""
     dtype = table.dtype
     if 'index' not in dtype.names or dtype['index'] != np.int64:
         return None
@@ -208,13 +208,24 @@ def _record_layout(table, frame, types):
                 or dtype[field].shape != (len(names),)):
             return None
         storage = dtype[field].base
+        if storage.kind not in 'iuf':
+            return None
+        seen.extend(names)
+        groups.append((field, names, storage))
+    if len(seen) != len(set(seen)):
+        return None
+    return groups
+
+
+def _record_layout(table, frame, types):
+    """Match actual HDF5 block names and column order, including on resume."""
+    groups = _numeric_blocks(table)
+    if groups is None or sum(len(names) for _, names, _ in groups) != len(frame.columns):
+        return None
+    for _, names, storage in groups:
         for name in names:
             if name not in frame or storage != types.get(name, frame[name].dtype):
                 return None
-        seen.extend(names)
-        groups.append((field, names, storage))
-    if len(seen) != len(frame.columns) or set(seen) != set(frame.columns):
-        return None
     return groups
 
 
@@ -305,6 +316,52 @@ class PyTablesBarcodeDB(BarcodeDB):
                     columns=self._get_bc_column_types().keys())
 
         return barcodes
+
+    def iter_barcode_columns(self, fov, columns, chunk_size=131072):
+        """Yield numeric column arrays in row order, without the row index.
+
+        HDF5 table records interleave intensity traces with the few fields
+        needed for thresholding. Read a bounded block and detach only the
+        requested columns. Let pandas interpret other layouts.
+        """
+        if chunk_size <= 0:
+            raise ValueError('chunk_size must be positive')
+        columns = list(columns)
+        try:
+            store = self._dataSet.open_pandas_hdfstore(
+                'r', 'barcode_data', self._analysisTask, fov, 'barcodes')
+        except FileNotFoundError:
+            return  # A completed, empty decode can have no file.
+        with store:
+            if 'barcodes' not in store:
+                return
+            storer = store.get_storer('barcodes')
+            if not storer.is_table:
+                start = 0
+                while True:
+                    part = store.select('barcodes', start=start, stop=start + chunk_size)
+                    if part.empty:
+                        break
+                    yield {c: part[c].to_numpy(copy=True) for c in columns}
+                    start += len(part)
+                return
+            table = storer.table
+            layout = _numeric_blocks(table)
+            positions = {name: (field, i)
+                         for field, names, _ in (layout or [])
+                         for i, name in enumerate(names)}
+            direct = all(c in positions for c in columns)
+            for start in range(0, table.nrows, chunk_size):
+                stop = min(start + chunk_size, table.nrows)
+                if direct:
+                    block = table.read(start, stop)
+                    result = {c: block[positions[c][0]][:, positions[c][1]].copy()
+                              for c in columns}
+                    del block
+                else:
+                    part = store.select('barcodes', start=start, stop=stop, columns=columns)
+                    result = {c: part[c].to_numpy(copy=True) for c in columns}
+                yield result
 
     def get_filtered_barcodes(
             self, areaThreshold: int, intensityThreshold: float,

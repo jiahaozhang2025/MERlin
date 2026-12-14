@@ -1,4 +1,4 @@
-"""Compatibility tests for the optional batched barcode table writer."""
+"""Compatibility tests for barcode table writers and the column reader."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -61,6 +61,46 @@ class BarcodeWriteTest(unittest.TestCase):
         assert_frame_equal(ref.get_filtered_barcodes(3, .2, .8, fov=5),
                            test.get_filtered_barcodes(3, .2, .8, fov=5),
                            check_exact=True)
+
+    def check_columns(self, db, expected):
+        columns = ['min_distance', 'area', 'mean_intensity', 'barcode_id']
+        chunks = list(db.iter_barcode_columns(5, columns, chunk_size=7))
+        self.assertEqual([len(b['area']) for b in chunks], [7, 7, 7, 1])
+        for c in columns:
+            for block in chunks:
+                self.assertTrue(block[c].flags.owndata)
+                self.assertEqual(block[c].dtype, expected[c].dtype)
+            np.testing.assert_array_equal(
+                np.concatenate([block[c] for block in chunks]), expected[c])
+
+    def test_read_projected_columns(self):
+        for backend in ('pandas', 'batched'):
+            for level in (0, 5):
+                with self.subTest(backend=backend, level=level):
+                    db = self.db(backend + str(level), barcode_write_backend=backend,
+                                 barcode_complevel=level)
+                    for z in (0, 1):
+                        db.write_barcodes(_plane(z, traces=True, size=11), 5)
+                    self.check_columns(db, db.get_barcodes(5))
+
+    def test_column_reader_pandas_layouts(self):
+        frame = _plane(size=22)
+        for fmt in ('fixed', 'table'):
+            with self.subTest(fmt=fmt):
+                db = self.db(fmt)
+                with pd.HDFStore(self.root / fmt / '5.h5', 'w') as store:
+                    store.put('barcodes', frame, format=fmt,
+                              data_columns=['area'] if fmt == 'table' else None)
+                self.check_columns(db, frame)
+
+    def test_column_reader_empty_field(self):
+        db = self.db('missing')
+        self.assertEqual(list(db.iter_barcode_columns(5, ['area'])), [])
+        with pd.HDFStore(self.root / 'missing' / '5.h5', 'w'):
+            pass
+        self.assertEqual(list(db.iter_barcode_columns(5, ['area'])), [])
+        with self.assertRaises(ValueError):
+            list(db.iter_barcode_columns(5, ['area'], chunk_size=0))
 
     def test_two_planes(self):
         for traces in (False, True):

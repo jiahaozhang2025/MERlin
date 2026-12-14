@@ -468,6 +468,40 @@ class _Pipeline(unittest.TestCase):
 
 class HistogramTests(_Pipeline):
 
+    def test_pooled_backends_and_resume(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            ref = threshold_task(self.ds, 'ThreshLegacy', threshold_backend='legacy')
+            ref.run()
+            streamed = threshold_task(self.ds, 'ThreshStream', threshold_cache_mb=0)
+            streamed.run()
+        for option in ('threshold_backend', 'threshold_cache_mb'):
+            self.assertNotIn(option, self.pooled.parameters)
+        for task in (self.pooled, streamed):
+            for result in ('intensity_bins', 'distance_bins', 'area_bins',
+                           'blank_counts', 'coding_counts', 'complete_fragments'):
+                load = self.ds.load_numpy_analysis_result
+                np.testing.assert_array_equal(load(result, task), load(result, ref))
+        # Simulate a checkpoint with only the first field counted.
+        bins = (ref.get_intensity_bins(), ref.get_distance_bins(), ref.get_area_bins())
+        frame = self.raw[0]
+        cb = self.decode.get_codebook()
+        for result, ids in [('blank_counts', cb.get_blank_indexes()),
+                            ('coding_counts', cb.get_coding_indexes())]:
+            counts = ref._extract_counts(frame[frame.barcode_id.isin(ids)], *bins)
+            self.ds.save_numpy_analysis_result(counts, result, streamed)
+        self.ds.save_numpy_analysis_result(
+            [True, False, False], 'complete_fragments', streamed)
+        with contextlib.redirect_stdout(io.StringIO()):
+            streamed._run_analysis()
+        for result in ('blank_counts', 'coding_counts', 'complete_fragments'):
+            np.testing.assert_array_equal(load(result, streamed), load(result, ref))
+
+    def test_threshold_options(self):
+        for options in (dict(threshold_backend='invalid'), dict(threshold_cache_mb=-1),
+                        dict(threshold_cache_mb=True), dict(threshold_cache_mb=0.5)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                threshold_task(self.ds, 'InvalidThreshold', **options)
+
     def test_unset_options_change_nothing(self):
         for result in ('blank_counts', 'coding_counts', 'intensity_bins',
                        'distance_bins', 'area_bins', 'complete_fragments'):

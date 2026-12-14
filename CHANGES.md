@@ -193,6 +193,14 @@ Opt-in tasks; nothing changes unless an analysis lists them
 
 ### Barcode filtering (`merlin/analysis/filterbarcodes.py`)
 
+- `GenerateAdaptiveThreshold` now reads pooled PyTables barcodes in batches
+  by default. It caches transformed intensity and a combined blank/coding,
+  distance and area bin for sampled fields. This avoids a second read for
+  fields that fit. The bins, cutoff rule and checkpoint format are unchanged.
+- `threshold_cache_mb` limits the cached arrays to 1024 MiB by default.
+  Set it to 0 to stream without retaining samples. Set `threshold_backend`
+  to `legacy` to use the original DataFrame path. Location-stratified fits
+  continue to use that path automatically.
 - `threshold_solver_method`: Adds cumulative-bin threshold selection for better
   control of the requested misidentification rate.
 - `intensity_transform`: Selects linear or log10 intensity space for adaptive

@@ -84,3 +84,10 @@ select compatible strip processing and DAX read-ahead automatically.
 The example keeps sampled diagnostic images for preprocessing, decoding
 and filtering. It skips intermediate Optimize TIFFs and starts each
 Decode fragment fresh.
+
+[Threshold](../../DETAILED_WALKTHROUGH.md#barcode-filtering) streams the
+decoded tables and caches up to 1024 MiB of compact sample arrays by
+default. This saves a second read of the sampled fields that fit. For
+smaller workers, lower `threshold_cache_mb` in the Threshold parameters.
+Zero disables caching. To reproduce the original DataFrame implementation,
+set `"threshold_backend": "legacy"`. Neither setting changes the 5% target.

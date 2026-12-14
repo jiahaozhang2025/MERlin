@@ -774,6 +774,58 @@ change, and without it the images are exactly as before.
 
 ## Barcode filtering
 
+**Building the pooled histogram.** `GenerateAdaptiveThreshold` samples up
+to 20 completed fields by default to choose the intensity range. The
+distance and area edges are already known. With `threshold_backend` set
+to its default of `auto`, the task reads standard PyTables records in
+batches of 131,072. It extracts the four columns it needs and releases the
+wide records, including per-bit traces. For each sampled barcode it keeps
+the transformed intensity and a single index encoding blank or coding,
+distance bin and area bin. With float32 intensity and the standard grid
+these arrays use six bytes per barcode.
+
+Once the intensity edges are known, the task bins the cached intensities
+and counts the combined indices with `numpy.bincount`. As before, intensity
+and distance use right-closed bins, area uses left-closed bins, and values
+outside the grid fall into the nearest edge bin. Unknown barcode IDs can
+affect the sampled range and contribute to neither count histogram.
+Fields outside the sample are read once as they become available.
+
+`threshold_cache_mb` caps the retained sample arrays at 1024 MiB by
+default. A sampled field that exceeds the remaining space is reread in
+full batches during counting. No partial field is counted twice. Set the
+limit to 0 to keep only the current batch. The worker also needs space
+for the reader, temporary arrays, histograms and Python runtime. The
+cache lives only in memory. Resuming from saved bins and counts skips
+completed fields and needs no cache.
+
+Set `threshold_backend` to `legacy` for the DataFrame implementation.
+Location strata, custom database implementations, overridden counting
+methods and overlapping blank and coding IDs use that path automatically.
+Both paths use the same sampling rule, saved arrays and cutoff solver.
+
+**Threshold benchmark.** Each acquisition had 12 completed fields with
+per-bit traces. All 12 fit in the sample cache. Times include reading
+the decoded tables and saving the threshold task results. They exclude
+worker startup, the separate cutoff calculation and downstream filtering.
+Each time is the mean of two runs on the same worker per acquisition,
+reversing the order of the implementations for the second comparison.
+Each worker requested one core and 4 GiB. Shared storage and file cache
+state can affect these measurements.
+
+| Acquisition | Input rows | `cdd633b` | Updated | Peak RSS before → after |
+| --- | ---: | ---: | ---: | ---: |
+| LOW | 132,868,311 | 71.5 s | 27.7 s | 4,238 → 1,635 MiB |
+| HIGH | 120,360,580 | 64.0 s | 25.6 s | 3,911 → 1,549 MiB |
+
+The original LOW task finished despite its reported peak exceeding the
+requested memory. The bin edges, histograms and cutoffs matched exactly.
+Applying the 5% target and reopening the saved results reproduced all
+11,974,873 retained rows across both acquisitions, including row order
+and all 37 columns. For larger runs, most fields may fall outside the
+sample. With saved bin edges, counting the same fields once took 27.0 s
+versus 46.0 s on LOW and 25.5 s versus 39.3 s on HIGH.
+
 **`threshold_solver_method: cumulative_bins`** (default). The adaptive filter
 bins barcodes by intensity, distance and area, ranks the bins by blank
 fraction, and keeps the best bins up to the target misidentification rate.

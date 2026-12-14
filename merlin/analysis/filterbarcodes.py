@@ -8,6 +8,7 @@ from scipy import optimize, special
 
 from merlin.core import analysistask
 from merlin.analysis import decode
+from merlin.util import barcodedb
 from merlin.util import barcodefilters
 from merlin.util import imagesample
 from merlin.util import locationstrata
@@ -358,6 +359,100 @@ class FilterBarcodes(AbstractFilterBarcodes):
             fov=fragmentIndex)
 
 
+class _ThresholdProjection:
+    """Accumulate blank and coding bins from bounded batches of barcode rows.
+
+    The intensity edges are unknown until all sampled fields have been read.
+    Distance, area and codeword class can already be assigned. Keep only
+    that joint bin and the transformed intensity until the edges are ready.
+    """
+
+    columns = ('barcode_id', 'mean_intensity', 'min_distance', 'area')
+
+    def __init__(self, codebook, distance_bins, area_bins, transform, cache_mb):
+        self.distance = distance_bins
+        self.area = area_bins
+        self.transform = transform
+        self.remaining = cache_mb * 1024**2
+        self.cache = {}
+        self.blank = codebook.get_blank_indexes()
+        self.coding = codebook.get_coding_indexes()
+        self.kind = np.full(65536, 2, dtype=np.uint8)
+        for category, ids in enumerate((self.blank, self.coding)):
+            self.kind[[int(i) for i in ids if 0 <= i < len(self.kind)]] = category
+        self.stride = (len(distance_bins)-1) * (len(area_bins)-1)
+        self.index_dtype = np.min_scalar_type(2 * self.stride - 1)
+
+    def _project(self, block):
+        ids = block['barcode_id']
+        intensity, distance, area = (block[c] for c in self.columns[1:])
+        # Match the common dtype of the reference DataFrame's three columns.
+        dtype = np.result_type(intensity, distance, area)
+        intensity = intensity.astype(dtype, copy=False)
+        distance = distance.astype(dtype, copy=False)
+        area = area.astype(dtype, copy=False)
+        if ids.dtype == np.uint16:
+            kind = self.kind[ids]
+        else:
+            kind = np.full(len(ids), 2, dtype=np.uint8)
+            kind[np.isin(ids, self.blank)] = 0
+            kind[np.isin(ids, self.coding)] = 1
+        if np.any(kind == 2):
+            # Unknown IDs influence the sampled range but neither histogram.
+            keep = kind != 2
+            intensity, distance, area, kind = (
+                x[keep] for x in (intensity, distance, area, kind))
+        transformed = _transform_intensity_values(intensity, self.transform)
+        d = np.digitize(distance, self.distance, right=True) - 1
+        a = np.digitize(area, self.area) - 1
+        np.clip(d, 0, len(self.distance)-2, out=d)
+        np.clip(a, 0, len(self.area)-2, out=a)
+        d *= len(self.area)-1
+        d += a
+        d += kind.astype(np.intp) * self.stride
+        return transformed.astype(dtype, copy=False), d.astype(self.index_dtype)
+
+    def _sample_field(self, db, fov):
+        maximum = None
+        parts = []
+        size = 0
+        columns = self.columns if self.remaining else ('mean_intensity',)
+        for block in db.iter_barcode_columns(fov, columns):
+            value = pandas.Series(block['mean_intensity'], copy=False).max()
+            maximum = value if maximum is None else np.fmax(maximum, value)
+            if parts is not None and self.remaining:
+                pair = self._project(block)
+                size += sum(x.nbytes for x in pair)
+                if size <= self.remaining:
+                    parts.append(pair)
+                else:
+                    # Re-read the entire field later, never a partial prefix.
+                    parts = None
+        if parts is not None and self.remaining:
+            self.cache[fov] = parts
+            self.remaining -= size
+        return np.nan if maximum is None else maximum
+
+    def sample_max(self, db, fovs):
+        return np.max([self._sample_field(db, fov) for fov in fovs])
+
+    def accumulate(self, db, fov, intensity_bins, blank, coding):
+        parts = self.cache.pop(fov, None)
+        if parts is None:
+            parts = (self._project(block) for block in db.iter_barcode_columns(
+                fov, self.columns))
+        for intensity, joint in parts:
+            i = np.digitize(intensity, intensity_bins, right=True) - 1
+            np.clip(i, 0, len(intensity_bins)-2, out=i)
+            # Place intensity last during accumulation so the cached index
+            # is independent of the number of intensity bins.
+            flat = joint.astype(np.intp) * blank.shape[0] + i
+            counts = np.bincount(flat, minlength=2 * blank.size)
+            counts = counts.reshape(2, *blank.shape[1:], blank.shape[0])
+            blank += np.moveaxis(counts[0], -1, 0)
+            coding += np.moveaxis(counts[1], -1, 0)
+
+
 class GenerateAdaptiveThreshold(analysistask.AnalysisTask):
 
     """
@@ -414,6 +509,11 @@ class GenerateAdaptiveThreshold(analysistask.AnalysisTask):
         # arriving. The original loop had no sleep at all and burned a core.
         if 'poll_interval' not in self.parameters:
             self.parameters['poll_interval'] = 30
+        if self.parameters.get('threshold_backend', 'auto') not in ('auto', 'legacy'):
+            raise ValueError('threshold_backend must be auto or legacy')
+        cache = self.parameters.get('threshold_cache_mb', 1024)
+        if isinstance(cache, bool) or not isinstance(cache, int) or cache < 0:
+            raise ValueError('threshold_cache_mb must be a nonnegative integer')
         # Optional: a location strata directory (merlin.util.locationstrata).
         # With it the task also builds one histogram per location, for
         # AdaptiveFilterBarcodes location_stratified. Read with .get and
@@ -1002,6 +1102,17 @@ class GenerateAdaptiveThreshold(analysistask.AnalysisTask):
             strata = self._open_location_strata(
                 blankCounts, codingCounts, completeFragments)
 
+        projection = None
+        if (strata is None and type(barcodeDB) is barcodedb.PyTablesBarcodeDB
+                and type(self)._extract_counts is GenerateAdaptiveThreshold._extract_counts
+                and self.parameters.get('threshold_backend', 'auto') == 'auto'
+                and not set(codebook.get_blank_indexes()).intersection(
+                    codebook.get_coding_indexes())):
+            projection = _ThresholdProjection(
+                codebook, distanceBins, areaBins,
+                _get_intensity_transform_method(self.parameters),
+                self.parameters.get('threshold_cache_mb', 1024))
+
         self.dataSet.save_numpy_analysis_result(
             areaBins, 'area_bins', self)
         if distanceBins is not None:
@@ -1025,58 +1136,52 @@ class GenerateAdaptiveThreshold(analysistask.AnalysisTask):
                     time.sleep(self.parameters['poll_interval'])
                     continue
 
-                if True:
-                    def extreme_values(inputData: pandas.Series):
-                        return inputData.min(), inputData.max()
-                    sampleSize = min(sampleTarget, len(readyFragments))
-                    sampledFragments = np.random.choice(
-                            readyFragments, size=sampleSize, replace=False)
-                    intensityExtremes = [
-                        extreme_values(barcodeDB.get_barcodes(
-                            i, columnList=['mean_intensity'])['mean_intensity'])
-                        for i in sampledFragments]
-                    maxIntensity = np.max([x[1] for x in intensityExtremes])
-                    intensityBins = _build_intensity_bins(
-                        maxIntensity,
-                        self.parameters['intensity_bins'],
-                        _get_intensity_transform_method(self.parameters))
-                    self.dataSet.save_numpy_analysis_result(
-                        intensityBins, 'intensity_bins', self)
-
-                    blankCounts = np.zeros((len(intensityBins)-1,
-                                            len(distanceBins)-1,
-                                            len(areaBins)-1))
-                    codingCounts = np.zeros((len(intensityBins)-1,
-                                            len(distanceBins)-1,
-                                            len(areaBins)-1))
-                    if strata is not None:
-                        strataShape = (len(strata['names']),) \
-                            + blankCounts.shape
-                        strata['blank'] = np.zeros(strataShape)
-                        strata['coding'] = np.zeros(strataShape)
-                        strata['per_fov'] = {}
+                sampledFragments = np.random.choice(
+                    readyFragments, size=sampleTarget, replace=False)
+                if projection is not None:
+                    maxIntensity = projection.sample_max(barcodeDB, sampledFragments)
+                else:
+                    maxIntensity = np.max([
+                        barcodeDB.get_barcodes(
+                            i, columnList=['mean_intensity'])['mean_intensity'].max()
+                        for i in sampledFragments])
+                intensityBins = _build_intensity_bins(
+                    maxIntensity, self.parameters['intensity_bins'],
+                    _get_intensity_transform_method(self.parameters))
+                self.dataSet.save_numpy_analysis_result(
+                    intensityBins, 'intensity_bins', self)
+                blankCounts = np.zeros((len(intensityBins)-1, len(distanceBins)-1,
+                                        len(areaBins)-1))
+                codingCounts = np.zeros_like(blankCounts)
+                if strata is not None:
+                    strataShape = (len(strata['names']),) + blankCounts.shape
+                    strata['blank'] = np.zeros(strataShape)
+                    strata['coding'] = np.zeros(strataShape)
+                    strata['per_fov'] = {}
 
             else:
                 progressed = False
                 for i in selectedFragments:
                     if not completeFragments[i] and decodeTask.is_complete(i):
                         progressed = True
-                        barcodes = barcodeDB.get_barcodes(
-                            i, columnList=['barcode_id', 'mean_intensity',
-                                           'min_distance', 'area'] + (
-                                [] if strata is None else ['x', 'y', 'z']))
-                        blankCounts += self._extract_counts(
-                            barcodes[barcodes['barcode_id'].isin(
-                                codebook.get_blank_indexes())],
-                            intensityBins, distanceBins, areaBins)
-                        codingCounts += self._extract_counts(
-                            barcodes[barcodes['barcode_id'].isin(
-                                codebook.get_coding_indexes())],
-                            intensityBins, distanceBins, areaBins)
-                        if strata is not None:
-                            self._add_location_strata_counts(
-                                strata, i, barcodes, codebook,
-                                intensityBins, distanceBins, areaBins)
+                        if projection is not None:
+                            projection.accumulate(
+                                barcodeDB, i, intensityBins, blankCounts, codingCounts)
+                        else:
+                            columns = list(_ThresholdProjection.columns)
+                            if strata is not None:
+                                columns.extend(['x', 'y', 'z'])
+                            barcodes = barcodeDB.get_barcodes(i, columnList=columns)
+                            for counts, ids in (
+                                    (blankCounts, codebook.get_blank_indexes()),
+                                    (codingCounts, codebook.get_coding_indexes())):
+                                counts += self._extract_counts(
+                                    barcodes[barcodes['barcode_id'].isin(ids)],
+                                    intensityBins, distanceBins, areaBins)
+                            if strata is not None:
+                                self._add_location_strata_counts(
+                                    strata, i, barcodes, codebook,
+                                    intensityBins, distanceBins, areaBins)
                         updated = True
                         completeFragments[i] = True
 
