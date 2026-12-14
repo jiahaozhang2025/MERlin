@@ -39,7 +39,10 @@ major change was made.
     other backends. Explicit and saved chunk sizes are preserved.
   - `spot_extraction_backend` defaults to `grouped`. It reuses the pixels
     of each connected component for all measurements, including optional
-    per-bit traces. NumPy handles unsupported inputs.
+    per-bit traces. When no label image is requested, the rebuilt native
+    extension counts areas while labeling and preserves the original spot
+    IDs. With global alignment, pandas can reuse the finished columns.
+    NumPy handles unsupported inputs.
   - `barcode_write_backend` defaults to `batched` for Decode. It writes
     numeric HDF5 tables in bounded batches. Row labels are preserved.
     Select `pandas` to build an auxiliary search index on new tables.

@@ -102,6 +102,58 @@ class GroupedSpotTests(unittest.TestCase):
         self.assertEqual(frame.intensity_4.item(), 0.5)
 
     @unittest.skipIf(decoding._spot_groups is None, 'requires native extension')
+    def test_all_small_neighborhoods_without_label_output(self):
+        # Pack all 3**9 patterns into a plane separated by background.
+        # This includes bridges, touching codes and discarded singletons.
+        tiles = np.full((3**9, 4, 4), -1, np.int32)
+        ids = np.arange(len(tiles))
+        for i in range(9):
+            tiles[:, i // 3, i % 3] = (ids // (3**i)) % 3 - 1
+        image = tiles.reshape(81, 243, 4, 4).transpose(0, 2, 1, 3).reshape(324, 972)
+        for minimum in (1, 2, 4):
+            self.compare(image, bits=5, minimum=minimum, labels=False, aligner=Aligner())
+
+    @unittest.skipUnless(hasattr(decoding._spot_groups, 'aggregate_decoded'),
+                         'requires fused labeling')
+    def test_merges_keep_first_id_without_explicit_label_plane(self):
+        image = np.array([[0, -1, -1, -1, 0, -1, 0, 3, 4],
+                          [0, -1, -1, -1, 0,  0, 0, 3, -1],
+                          [0, -1, -1,  0, 0, -1, 0, 3, 5],
+                          [0,  0,  0,  0, 0, -1, 0, 3, 5]], np.int32)
+        with patch.object(decoding.measure, 'label', side_effect=AssertionError):
+            frame = self.decoder.extract_barcodes_with_index(
+                image, image.astype('f4'), None, image.astype('f4'),
+                1, 0, 0, minimumArea=2, extractionBackend='grouped')
+        self.assertEqual(frame.unique_id.tolist(), [1, 2, 4])
+        self.assertEqual(frame.barcode_id.tolist(), [0, 3, 5])
+        self.compare(image, labels=False, bits=22, minimum=3)
+
+    @unittest.skipIf(decoding._spot_groups is None, 'requires native extension')
+    def test_without_label_output_at_boundaries_and_fallback(self):
+        for image in (self.image[:1], self.image[:, :1].copy(),
+                      np.full((1, 1), -1, np.int32), np.zeros((1, 1), np.int32),
+                      self.rng.integers(-1, 2, size=(67, 81), dtype=np.int32)):
+            self.compare(image, minimum=1, labels=False)
+            self.compare(image, bits=3, labels=False, aligner=Aligner(), crop=2)
+        self.compare(self.image[:, ::-1], labels=False, native=False)
+        # An extension built before fused labeling still accepts saved labels.
+        class OldBuild:
+            aggregate = staticmethod(decoding._spot_groups.aggregate)
+
+        with patch.object(decoding, '_spot_groups', OldBuild):
+            self.compare(self.image, labels=False, bits=4)
+
+    @unittest.skipUnless(hasattr(decoding._spot_groups, 'aggregate_decoded'),
+                         'requires fused labeling')
+    def test_native_rejects_invalid_decoded_arrays(self):
+        img = self.image
+        mag = img.astype(np.float32)
+        for args in ((mag, mag, mag, None, 1), (img, mag, mag[:-1], None, 1),
+                     (img, mag, mag, mag, 1), (img, mag, mag, None, 0)):
+            with self.assertRaises(ValueError):
+                decoding._spot_groups.aggregate_decoded(*args)
+
+    @unittest.skipIf(decoding._spot_groups is None, 'requires native extension')
     def test_native_rejects_invalid_labels_and_shapes(self):
         img = self.image
         lab = np.zeros_like(img, dtype=np.int64)

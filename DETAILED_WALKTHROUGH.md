@@ -107,16 +107,27 @@ masks can favor blocked decoding.
 
 **`spot_extraction_backend: grouped`** (default). This setting applies to
 spot extraction in the Decode task, independently of the pixel decoder.
-The usual scikit-image connected-component labels determine which pixels
-belong to each spot. A native CPU extension counts the pixels in each label,
-skips labels smaller than `minimum_area`, and stores the remaining pixel
-indices in groups. Within each group, pixels stay in row-major order.
-The original component IDs and gaps between IDs are preserved.
+The native CPU extension labels a decoded plane and counts component areas
+in the same scan. Pixels of the same code connect along edges or diagonals.
+The background value is −1, so barcode 0 remains a valid call. When a pixel
+joins two regions, the one encountered first in row-major order determines
+their position in the final numbering. Components smaller than
+`minimum_area` still consume an ID. This preserves gaps in `unique_id`.
 
-The extractor reuses those indices for intensity, distance, centroid and
+The scan uses temporary 32-bit component numbers. It avoids constructing
+the shifted input and the full scikit-image label image. When
+`write_unique_id_images` is enabled, the extractor uses scikit-image and
+reuses its labels for grouping. An older native build also uses this path.
+Rebuild the extension to enable the combined scan.
+
+The extractor gathers each surviving component's pixel indices in row-major
+order. It reuses those indices for intensity, distance, centroid and
 optional per-bit intensity measurements. Each mean uses float64 summation
 in the original pixel order before conversion to float32. The same Python
 code applies crop offsets, global alignment and output column ordering.
+With global alignment the grouped extractor passes the finished columns
+directly to pandas, avoiding a copy of all per-bit traces. The batched
+writer can read these columns individually.
 The grouping step takes place after strip assembly, so spots can span
 multiple strips.
 
@@ -331,6 +342,31 @@ Both repetitions matched all labels, magnitudes and distances for
 29,451,344 saved barcode rows bit for bit. Separate numerical tests
 covered calibration values near rounding boundaries and a blocked
 fallback that replaces partially written traces.
+
+The spot extraction comparison used `97cad3f` as its baseline. Both
+versions ran twice on the same four fields with one pinned core and
+4 GiB per job. Run order reversed on the second pass. Times are mean
+seconds per seven-plane field. Extraction excludes barcode writing.
+
+| Measure | `97cad3f` | Updated | Time saved | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Spot extraction with 22 traces | 5.79 | 3.32 | 2.47 | 42.6% |
+| Spot extraction without traces | 1.79 | 1.29 | 0.51 | 28.3% |
+| Spot extraction across all fields | 3.79 | 2.30 | 1.49 | 39.2% |
+| Barcode writing across all fields | 2.33 | 2.67 | -0.33 | -14.3% |
+| Complete Decode through barcode writing | 18.89 | 17.83 | 1.06 | 5.6% |
+
+The first two rows split the fields by trace setting. Savings use
+unrounded means. Writing took longer on the trace fields, offsetting
+part of the extraction savings. All eight extraction times and all
+eight complete runs improved. Mean peak process memory went from
+2,571 to 2,360 MiB.
+
+Both repetitions matched all 29,451,344 saved rows, including row order,
+indices, column types and numeric bytes. Threshold caches matched the
+source tables. Alternating extractors on identical decoded arrays also
+gave identical in-memory columns before the writer's type conversions,
+including 479,695,920 per-bit means per repetition.
 
 ### Other decoding options
 

@@ -132,9 +132,13 @@ def _grouped_spot_statistics(labels, decoded, magnitudes, distances, traces, min
     if (magnitudes.ndim != 2 or distances.ndim != 2
             or (traces is not None and traces.ndim != 3)):
         return None
-    keys, xy, stats = _spot_groups.aggregate(
-        np.ascontiguousarray(labels, dtype=np.int64), decoded, magnitudes,
-        distances, traces, int(minimumArea))
+    if labels is None:
+        keys, xy, stats = _spot_groups.aggregate_decoded(
+            decoded, magnitudes, distances, traces, int(minimumArea))
+    else:
+        keys, xy, stats = _spot_groups.aggregate(
+            np.ascontiguousarray(labels, dtype=np.int64), decoded, magnitudes,
+            distances, traces, int(minimumArea))
     channels = 0 if traces is None else len(traces)
     return (np.frombuffer(keys, np.int32).reshape(3, -1),
             np.frombuffer(xy, np.float64).reshape(2, -1),
@@ -853,13 +857,15 @@ class PixelBasedDecoder(object):
         if is3D:
             raise ValueError("3D barcode extraction not implimented")
 
-        # Label connected decoded regions. We keep label ids stable so the
-        # optional label image output remains compatible with downstream code.
-        labels = measure.label(decodedImage + 1)
         if extractionBackend not in ('numpy', 'grouped'):
             raise ValueError("extractionBackend must be numpy or grouped")
+        # The grouped kernel can count areas while labeling. Keep explicit
+        # scikit-image labels for image output and older native builds.
+        labels = None
         grouped = None
         if extractionBackend == 'grouped':
+            if outputLabels or not hasattr(_spot_groups, 'aggregate_decoded'):
+                labels = measure.label(decodedImage + 1)
             grouped = _grouped_spot_statistics(
                 labels, decodedImage, pixelMagnitudes, distances,
                 pixelTraces if extractIntensityTraces else None, minimumArea)
@@ -873,6 +879,8 @@ class PixelBasedDecoder(object):
                     counts = np.bincount(labels.ravel())
                     filteredLabels[counts[labels] < minimumArea] = 0
         else:
+            if labels is None:
+                labels = measure.label(decodedImage + 1)
             labelAreas = np.bincount(labels.ravel())
             if len(labelAreas) <= 1:
                 filteredLabels = labels
@@ -1013,7 +1021,14 @@ class PixelBasedDecoder(object):
                 for i in range(pixelTraces.shape[0]):
                     data[f'intensity_{i}'] = np.array([], dtype=np.float32)
 
-        df = pandas.DataFrame(data)
+        # The native columns own their storage and the batched writer reads
+        # them individually. Avoid consolidating a whole plane of traces.
+        # Without an aligner the global columns alias x/y/z, so retain the
+        # normal copy there to keep edits to each column independent.
+        if grouped is not None and globalAligner is not None:
+            df = pandas.DataFrame(data, copy=False)
+        else:
+            df = pandas.DataFrame(data)
 
         # Crop filter, on the image's own x (a column, against the image's
         # width) and y (a row, against its height). It used to compare x with

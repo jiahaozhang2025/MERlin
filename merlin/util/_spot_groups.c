@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Reduce connected components from skimage in label order. Each group's
+/* Reduce connected components in label order. Each group's
    indices stay in raster order, so even cancellation in float64 sums is
    handled in the same order as np.bincount on a masked plane. */
 static void summarize(const int32_t *pixels, const int32_t *decoded,
@@ -71,41 +71,123 @@ static void summarize(const int32_t *pixels, const int32_t *decoded,
     }
 }
 
-/* Count into a temporary label table. Replace counts with write cursors,
-   skipping discarded labels without renumbering the surviving spots. */
-static int group_pixels(const int64_t *labels, int n, int minimum,
-                        int32_t *cursor, int32_t *pixels, int32_t **pairs) {
-    int largest = 0, groups = 0;
-    for (int i = 0; i < n; i++) {
-        int64_t label = labels[i];
-        if (label < 0 || label > n) return -1;
-        if (label > largest) largest = (int)label;
-        cursor[label]++;
+/* Each provisional component stores its size or a negative link to an
+   earlier component. The earliest pixel must win every merge so final
+   labels follow the same raster order as measure.label(decoded + 1). */
+static inline int root_label(int32_t *table, int label) {
+    int root = label;
+    while (table[root] < 0) root = -table[root];
+    while (label != root) {
+        int parent = -table[label];
+        table[label] = -root;
+        label = parent;
     }
-    for (int i = 1; i <= largest; i++)
-        groups += cursor[i] >= minimum;
+    return root;
+}
+
+static int label_and_count(const int32_t *decoded, int n, int width,
+                           int32_t *labels, int32_t *table) {
+    int largest = 0;
+    for (int row = 0; row < n; row += width) {
+        for (int i = row; i < row + width; i++) {
+            int32_t code = decoded[i];
+            if (code == -1) {
+                labels[i] = 0;
+                continue;
+            }
+            int up = i - width, label = 0;
+            if (row && decoded[up] == code) {
+                /* All other matching predecessors touch the north pixel. */
+                label = root_label(table, labels[up]);
+            } else {
+                /* West and northwest already touch each other. Only the
+                   northeast neighbour can bridge two distinct roots. */
+                if (i > row) {
+                    if (decoded[i - 1] == code)
+                        label = root_label(table, labels[i - 1]);
+                    else if (row && decoded[up - 1] == code)
+                        label = root_label(table, labels[up - 1]);
+                }
+                if (row && i + 1 < row + width && decoded[up + 1] == code) {
+                    int other = root_label(table, labels[up + 1]);
+                    if (!label) label = other;
+                    else if (other && other != label) {
+                        int first = label < other ? label : other;
+                        int last = label < other ? other : label;
+                        table[first] += table[last];
+                        table[last] = -first;
+                        label = first;
+                    }
+                }
+            }
+            if (!label) label = ++largest;
+            labels[i] = label;
+            table[label]++;
+        }
+    }
+    return largest;
+}
+
+/* The ordinary path labels and counts in one pass. When a label image
+   was requested, reuse the explicit scikit-image labels instead. */
+static int group_pixels(const int64_t *labels, const int32_t *decoded,
+                        int n, int width, int minimum, int32_t *cursor,
+                        int32_t *pixels, int32_t **pairs, int32_t *provisional) {
+    int largest = 0, groups = 0;
+    if (provisional) {
+        largest = label_and_count(decoded, n, width, provisional, cursor);
+    } else {
+        for (int i = 0; i < n; i++) {
+            int64_t label = labels[i];
+            if (label < 0 || label > n) return -1;
+            if (label > largest) largest = (int)label;
+            cursor[label]++;
+        }
+    }
+    for (int i = 1; i <= largest; i++) {
+        /* Parents have smaller indices and are already flattened. */
+        if (cursor[i] < 0) {
+            int parent = -cursor[i];
+            if (cursor[parent] < 0) cursor[i] = cursor[parent];
+        } else {
+            groups += cursor[i] >= minimum;
+        }
+    }
     if (!groups) return 0;
     *pairs = malloc(2 * (size_t)groups * sizeof(int32_t));
     if (!*pairs) return -2;
-    int pos = 0, g = 0;
-    cursor[0] = -1;
+    /* Negative entries remain links. n is outside the pixel index range
+       and marks background and rejected roots. Count every root for the
+       public ID, including spots below the area threshold. */
+    int pos = 0, g = 0, id = 0;
+    cursor[0] = n;
     for (int i = 1; i <= largest; i++) {
         int count = cursor[i];
+        if (count < 0) continue;
+        id++;
         if (count >= minimum) {
-            (*pairs)[g] = i;
+            (*pairs)[g] = id;
             (*pairs)[(size_t)groups + g] = count;
             g++;
             cursor[i] = pos;
             pos += count;
         } else {
-            cursor[i] = -1;
+            cursor[i] = n;
         }
+    }
+    if (provisional) {
+        for (int i = 0; i < n; i++) {
+            int label = provisional[i];
+            if (cursor[label] < 0) label = -cursor[label];
+            if (cursor[label] != n) pixels[cursor[label]++] = i;
+        }
+        return groups;
     }
     for (int i = 0; i < n; i++) {
         int64_t label = labels[i];
         if (label < 0 || label > largest) return -1;
         int j = cursor[label];
-        if (j < 0) continue;
+        if (j == n) continue;
         if (j >= pos) return -1;
         pixels[j] = i;
         cursor[label]++;
@@ -118,28 +200,32 @@ static int group_pixels(const int64_t *labels, int n, int minimum,
     return groups;
 }
 
-static PyObject *aggregate(PyObject *self, PyObject *args) {
+static PyObject *reduce_spots(PyObject *args, int from_decoded) {
     PyObject *obj[5], *result = NULL, *ids = NULL, *xy = NULL, *values = NULL;
     Py_buffer v[5] = {{0}};
     int32_t *cursor = NULL, *pixels = NULL, *pairs = NULL;
+    int32_t *provisional = NULL;
     int minimum, groups;
-    if (!PyArg_ParseTuple(args, "OOOOOi", &obj[0], &obj[1], &obj[2], &obj[3],
-                          &obj[4], &minimum)) return NULL;
+    if (from_decoded) {
+        if (!PyArg_ParseTuple(args, "OOOOi", &obj[1], &obj[2], &obj[3],
+                              &obj[4], &minimum)) return NULL;
+    } else if (!PyArg_ParseTuple(args, "OOOOOi", &obj[0], &obj[1], &obj[2],
+                                 &obj[3], &obj[4], &minimum)) return NULL;
     int arrays = obj[4] == Py_None ? 4 : 5;
-    for (int i = 0; i < arrays; i++) {
+    for (int i = from_decoded; i < arrays; i++) {
         if (PyObject_GetBuffer(obj[i], &v[i], PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) < 0)
             goto done;
         if (v[i].ndim != (i == 4 ? 3 : 2) || v[i].itemsize != (i ? 4 : 8) ||
             (uintptr_t)v[i].buf % v[i].itemsize ||
             (i == 0 ? (strcmp(v[i].format, "l") && strcmp(v[i].format, "q"))
                     : strcmp(v[i].format, i == 1 ? "i" : "f")) ||
-            v[i].shape[v[i].ndim - 2] != v[0].shape[0] ||
-            v[i].shape[v[i].ndim - 1] != v[0].shape[1]) {
+            v[i].shape[v[i].ndim - 2] != v[from_decoded].shape[0] ||
+            v[i].shape[v[i].ndim - 1] != v[from_decoded].shape[1]) {
             PyErr_SetString(PyExc_ValueError, "Incompatible spot extraction arrays");
             goto done;
         }
     }
-    Py_ssize_t n = v[0].len / 8, bits = arrays == 5 ? v[4].shape[0] : 0;
+    Py_ssize_t n = v[1].len / 4, bits = arrays == 5 ? v[4].shape[0] : 0;
     if (minimum < 1 || n < 1 || n >= INT32_MAX ||
         n > PY_SSIZE_T_MAX / 16 || bits > PY_SSIZE_T_MAX / (4 * n) - 4) {
         PyErr_SetString(PyExc_ValueError, "Invalid spot dimensions or minimum area");
@@ -147,12 +233,17 @@ static PyObject *aggregate(PyObject *self, PyObject *args) {
     }
     cursor = calloc(n + 1, sizeof(int32_t));
     pixels = malloc(n * sizeof(int32_t));
-    if (!cursor || !pixels) {
+    if (from_decoded) provisional = malloc(n * sizeof(int32_t));
+    if (!cursor || !pixels || (from_decoded && !provisional)) {
         PyErr_NoMemory();
         goto done;
     }
     Py_BEGIN_ALLOW_THREADS
-    groups = group_pixels(v[0].buf, (int)n, minimum, cursor, pixels, &pairs);
+    groups = group_pixels(v[0].buf, v[1].buf, (int)n, (int)v[1].shape[1],
+                          minimum, cursor, pixels, &pairs, provisional);
+    free(provisional);
+    free(cursor);
+    provisional = cursor = NULL;
     Py_END_ALLOW_THREADS
     if (groups < 0) {
         if (groups == -2) PyErr_NoMemory();
@@ -172,12 +263,13 @@ static PyObject *aggregate(PyObject *self, PyObject *args) {
         float *stats = (float *)PyByteArray_AS_STRING(values);
         memcpy(keys, pairs, 2 * m * sizeof(int32_t));
         Py_BEGIN_ALLOW_THREADS
-        summarize(pixels, v[1].buf, v[2].buf, v[3].buf, v[4].buf, (int)v[0].shape[1],
+        summarize(pixels, v[1].buf, v[2].buf, v[3].buf, v[4].buf, (int)v[1].shape[1],
                   n, bits, m, keys, coords, stats);
         Py_END_ALLOW_THREADS
     }
     result = PyTuple_Pack(3, ids, xy, values);
 done:
+    free(provisional);
     free(cursor);
     free(pixels);
     free(pairs);
@@ -188,7 +280,16 @@ done:
     return result;
 }
 
+static PyObject *aggregate(PyObject *self, PyObject *args) {
+    return reduce_spots(args, 0);
+}
+
+static PyObject *aggregate_decoded(PyObject *self, PyObject *args) {
+    return reduce_spots(args, 1);
+}
+
 static PyMethodDef methods[] = {
+    {"aggregate_decoded", aggregate_decoded, METH_VARARGS, "Label and reduce a decoded plane."},
     {"aggregate", aggregate, METH_VARARGS, "Group labeled pixels and reduce spot statistics."},
     {NULL, NULL, 0, NULL}
 };
