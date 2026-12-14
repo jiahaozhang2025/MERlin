@@ -15,6 +15,10 @@ major change was made.
   - `decode_row_strip_height` defaults to `"auto"`. Compatible 2D translations
     and local filters run in 256-row strips. Other preprocessing recipes
     keep full planes, including depth registration and deconvolution.
+  - For eligible uint16 channels, Decode feeds chromatically corrected
+    rows directly into round translation. Both bilinear interpolations
+    retain double precision. Ambiguous clipping uses the full corrected
+    frame. Rebuild the native extension to enable this automatically.
   - `decode_read_threads` defaults to 4. A sequential strip run reads ahead
     from local DAX files, with at most one extra raw plane in flight.
     Setting this to 0 disables read-ahead.

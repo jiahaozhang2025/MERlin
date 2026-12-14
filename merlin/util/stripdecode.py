@@ -71,7 +71,8 @@ def _camera_copy(image):
     return np.ascontiguousarray(image)
 
 
-def _chromatic_frame(image, color, correction):
+def _chromatic_inputs(image, color, correction):
+    """Return a source image and optional native affine parameters."""
     if correction is None or type(correction) is aberration.IdentityChromaticCorrector:
         return image, None
     transforms = correction.transformations[correction.referenceColor]
@@ -87,8 +88,13 @@ def _chromatic_frame(image, color, correction):
     height, width = source.shape
     coefficients = np.ascontiguousarray(matrix[:2], dtype=np.float64)
     col_x, col_y = _column_terms(width, coefficients[0, 0], coefficients[1, 0])
-    output = np.empty(source.shape, dtype=np.float64)
     blocks = _affine_blocks(height, width, *coefficients.ravel())
+    return source, (coefficients, col_x, col_y, blocks)
+
+
+def _correct_full(source, coefficients, col_x, col_y, blocks):
+    height, width = source.shape
+    output = np.empty(source.shape, dtype=np.float64)
     low, high = _strip_warp.affine_u16(
         source, height, width, coefficients, col_x, col_y, blocks, output)
     # Match skimage's constant-zero clipping for finite uint16 sources.
@@ -102,25 +108,29 @@ def _chromatic_frame(image, color, correction):
     return output, (low, high)
 
 
+def _round_shift(mapping):
+    matrix = mapping.params
+    if (matrix.shape != (3, 3) or matrix[2, 2] != 1
+            or not np.array_equal(matrix[:, :2], np.eye(3)[:, :2])
+            or not np.isfinite(matrix[:2, 2]).all()
+            or np.any(np.abs(matrix[:2, 2]) >= 1e8)):
+        raise UnsupportedStripInput("Row-strip decoding needs a pure round translation")
+    return tuple(map(float, matrix[:2, 2]))
+
+
 class _Translation:
     def __init__(self, image, mapping, extrema=None):
-        matrix = mapping.params
-        if (matrix.shape != (3, 3) or matrix[2, 2] != 1
-                or not np.array_equal(matrix[:, :2], np.eye(3)[:, :2])
-                or not np.isfinite(matrix[:2, 2]).all()
-                or np.any(np.abs(matrix[:2, 2]) >= 1e8)):
-            raise UnsupportedStripInput("Row-strip decoding needs a pure round translation")
         if image.ndim != 2 or image.dtype not in (np.dtype("uint16"), np.dtype("float64")):
             raise UnsupportedStripInput("Row-strip decoding needs uint16 or float64 2D readouts")
         self.image = _camera_copy(image)
         self.height, self.width = image.shape
-        dx, dy = matrix[:2, 2]
-        self.shift = (float(dx), float(dy))
+        self.shift = _round_shift(mapping)
+        dx, dy = self.shift
         self.identity = dx == 0 and dy == 0
         if self.identity:
             return
-        self.x = _axis_plan(self.width, float(dx))
-        self.y = _axis_plan(self.height, float(dy))
+        self.x = _axis_plan(self.width, dx)
+        self.y = _axis_plan(self.height, dy)
         self.scratch = np.empty(2 * self.width, dtype=np.float64)
         if extrema is None:
             # Camera flips can leave negative strides on the original frame.
@@ -170,6 +180,67 @@ class _Translation:
         return values.astype(self.image.dtype, copy=False)
 
 
+class _AffineRows:
+    """Feed affine rows into the translation while they are still in cache."""
+
+    def __init__(self, source, mapping, affine):
+        self.image = source
+        self.mapping = mapping
+        self.affine = affine
+        self.bounds = float(source.min()), float(source.max())
+        height, width = source.shape
+        dx, dy = _round_shift(mapping)
+        self.x = _axis_plan(width, dx)
+        self.y = _axis_plan(height, dy)
+        self.scratch = np.empty(3 * width, dtype=np.float64)
+        self.full = None
+        self.zero = abs(dx) >= 1 or abs(dy) >= 1
+
+    def read(self, first, last, *, required_columns=slice(None)):
+        """Only the requested columns are guaranteed to be clipped correctly."""
+        if self.full is not None:
+            return self.full.read(first, last)
+        height, width = self.image.shape
+        out = np.empty((last - first, width), dtype=np.float32)
+        y = tuple(axis[first:last] for axis in self.y)
+        low, high = _strip_warp.affine_translate(
+            self.image, height, width, last - first, *self.affine,
+            *self.x, *y, self.scratch, out)
+        # A zero elsewhere in the affine image can relax the camera minimum.
+        # If this strip might need clipping, resolve it on the full frame.
+        if 0 < low < self.bounds[0] or high > self.bounds[1]:
+            return self._fallback(first, last)
+        # The global corrected range contains the local one. Rounding to
+        # float32 is monotone. A shift of at least one pixel guarantees
+        # zero padding somewhere, so translation then has a zero lower bound.
+        if ((not self.zero and out[:, required_columns].min() < np.float32(low))
+                or out.max() > np.float32(high)):
+            return self._fallback(first, last)
+        return out
+
+    def _fallback(self, first, last):
+        self.image, extrema = _correct_full(self.image, *self.affine)
+        self.full = _Translation(self.image, self.mapping, extrema)
+        return self.full.read(first, last)
+
+
+def _chromatic_frame(image, color, correction):
+    source, affine = _chromatic_inputs(image, color, correction)
+    if affine is None:
+        return source, None
+    return _correct_full(source, *affine)
+
+
+def _channel_plan(image, color, correction, mapping, *, stream):
+    if stream and hasattr(_strip_warp, 'affine_translate'):
+        source, affine = _chromatic_inputs(image, color, correction)
+        if affine is not None:
+            return _AffineRows(source, mapping, affine)
+        return _Translation(source, mapping)
+    corrected, extrema = _chromatic_frame(image, color, correction)
+    return _Translation(corrected, mapping, extrema)
+
+
 @lru_cache(maxsize=1)
 def _matching_fit_arithmetic():
     """Check the compiler's reduction order against this NumPy build."""
@@ -180,15 +251,19 @@ def _matching_fit_arithmetic():
     return result == registration.radial_centers(windows).tobytes()
 
 
+def _plane_shape(plans):
+    shape = plans[0].image.shape
+    if any(p.image.shape != shape for p in plans):
+        raise UnsupportedStripInput("All strip inputs must share the same shape")
+    return (len(plans), *shape)
+
+
 class RegisteredPlane:
     """Hold the corrected channels and translation plans for one plane."""
 
     def __init__(self, plans):
         self.plans = plans
-        shape = plans[0].image.shape
-        if any(p.image.shape != shape for p in plans):
-            raise UnsupportedStripInput("All strip inputs must share the same shape")
-        self.shape = (len(plans), *shape)
+        self.shape = _plane_shape(plans)
 
     def patches(self, channels, rows, cols):
         """Gather only the neighborhoods used for chromatic calibration."""
@@ -343,7 +418,7 @@ def _filter_strip(task, image, *, region=None, out=None):
     return image
 
 
-def prepare_plane(task, fov, z, correction, raw_reader=None):
+def _load_plans(task, fov, z, correction, raw_reader, *, stream):
     """Load each bit once, in codebook order, and plan its two warps."""
     _check_preprocess(task, correction)
     dataset = task.dataSet
@@ -356,11 +431,15 @@ def prepare_plane(task, fov, z, correction, raw_reader=None):
     for channel in channels:
         raw = raw_reader(channel, fov, z_position)
         color = org.get_data_channel_color(channel)
-        corrected, extrema = _chromatic_frame(raw, color, correction)
-        plans.append(_Translation(corrected, task.warpTask.get_transformation(fov, channel), extrema))
-        del raw, corrected
+        mapping = task.warpTask.get_transformation(fov, channel)
+        plans.append(_channel_plan(raw, color, correction, mapping, stream=stream))
+        del raw
+    return plans
 
-    return RegisteredPlane(plans)
+
+def prepare_plane(task, fov, z, correction, raw_reader=None):
+    """Keep double-precision corrected images for Optimize's later patch fits."""
+    return RegisteredPlane(_load_plans(task, fov, z, correction, raw_reader, stream=False))
 
 
 def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader=None,
@@ -373,12 +452,17 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
     """
     started = perf_counter()
     if prepared is None:
-        prepared = prepare_plane(task, fov, z, correction, raw_reader)
-    plans = prepared.plans
-    image_height, image_width = prepared.shape[1:]
+        plans = _load_plans(task, fov, z, correction, raw_reader, stream=True)
+        image_height, image_width = _plane_shape(plans)[1:]
+    else:
+        plans = prepared.plans
+        image_height, image_width = prepared.shape[1:]
     r0, r1, c0, c1 = crop if crop is not None else (0, image_height, 0, image_width)
     rows, cols = r1 - r0, c1 - c0
     halo = sum(int(np.ceil(2 * (sigma or 0))) for sigma in (task._highPassSigma, task._lowPassSigma))
+    # The filters cannot carry values from beyond the halo into the crop.
+    # Ignore padding there when deciding if translation needs global clipping.
+    required_columns = slice(max(0, c0 - halo), min(image_width, c1 + halo))
     processing_seconds = perf_counter() - started
     plane = None
     # A flat allocation keeps even the shorter final band contiguous.
@@ -393,7 +477,10 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
             len(plans), stop - row, cols)
         region = (inner, slice(c0, c1))
         for index, plan in enumerate(plans):
-            aligned = plan.read(first, last)
+            if isinstance(plan, _AffineRows):
+                aligned = plan.read(first, last, required_columns=required_columns)
+            else:
+                aligned = plan.read(first, last)
             _filter_strip(task, aligned, region=region, out=band[index])
         processing_seconds += perf_counter() - started
 

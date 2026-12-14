@@ -66,6 +66,104 @@ class StripWarpTest(unittest.TestCase):
                         self.assertEqual(extrema, (actual.min(), actual.max()))
                         np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
 
+    @staticmethod
+    def _plans(image, affine, shift):
+        correction = aberration.RigidChromaticCorrector(
+            {"ref": {"green": affine}}, referenceColor="ref")
+        mapping = transform.SimilarityTransform(translation=shift)
+        args = image, "green", correction, mapping
+        return (stripdecode._channel_plan(*args, stream=True),
+                stripdecode._channel_plan(*args, stream=False))
+
+    def test_streamed_affine_preserves_both_interpolations(self):
+        rng = np.random.default_rng(155)
+        source = rng.integers(80, 65536, (67, 131), dtype=np.uint16)[::-1, ::-1]
+        before = source.copy()
+        affine = transform.SimilarityTransform(
+            scale=0.991, rotation=0.0007, translation=(0.61, 0.24))
+        for shift in ((0., 0.), (-1.13, 3.5), (1.25, -2.8), (0., 4.),
+                      (-0.75, 0.001), (2., -0.9999999), (0., 85.), (-150., 1.)):
+            with self.subTest(shift=shift):
+                plan, full = self._plans(source, affine, shift)
+                self.assertEqual(full.image.dtype, np.float64)
+                for start, stop in ((11, 45), (0, 19), (40, 67), (66, 67), (1, 3)):
+                    actual = plan.read(start, stop)
+                    self.assertEqual(actual.dtype, np.float32)
+                    self.assertEqual(actual.tobytes(), full.read(start, stop).tobytes())
+                if hasattr(stripdecode._strip_warp, 'affine_translate'):
+                    self.assertIsInstance(plan, stripdecode._AffineRows)
+                    # Subpixel shifts can put edge samples below the strip's
+                    # local minimum, requiring the global clipping bounds.
+                    if shift == (0., 0.) or max(map(abs, shift)) >= 1:
+                        self.assertIsNone(plan.full)
+                    self.assertEqual(plan.scratch.size, 3 * source.shape[1])
+        np.testing.assert_array_equal(source, before)
+
+    def test_streamed_affine_resolves_ambiguous_clipping_once(self):
+        source = np.full((37, 65), 100, dtype=np.uint16)
+        # Fractional padding in either interpolation needs a global minimum.
+        for offset, shift in (((0.25, 0.25), (0., 0.)), ((0., 0.), (0.25, 0.25)),
+                              ((0.25, 1.25), (0., 0.))):
+            with self.subTest(offset=offset, shift=shift):
+                affine = transform.EuclideanTransform(translation=offset)
+                plan, full = self._plans(source, affine, shift)
+                self.assertEqual(plan.read(3, 17).tobytes(), full.read(3, 17).tobytes())
+                if isinstance(plan, stripdecode._AffineRows):
+                    self.assertIsNotNone(plan.full)
+                    fallback = plan.full
+                self.assertEqual(plan.read(14, 37).tobytes(), full.read(14, 37).tobytes())
+                if isinstance(plan, stripdecode._AffineRows):
+                    self.assertIs(plan.full, fallback)
+
+    @unittest.skipUnless(hasattr(stripdecode._strip_warp, "affine_translate"),
+                         "requires native affine streaming")
+    def test_crop_checks_clipping_through_the_whole_filter_halo(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        source = np.full((64, 96), 100, dtype=np.uint16)
+        task = SimpleNamespace(_highPassSigma=3, _lowPassSigma=1,
+                               _highPassClip=True, _clipStage='lowpass')
+        # Only column zero needs clipping. Its influence extends eight
+        # columns through the two Gaussian filters (radii six and two).
+        for left in (0, 8, 9, 15):
+            with self.subTest(left=left):
+                plan, full = self._plans(source, transform.EuclideanTransform(), (-0.5, 0.))
+                crop = (2, 63, left, 93)
+                with patch.object(stripdecode, '_load_plans', return_value=[plan]):
+                    result, _ = stripdecode.decode_plane(
+                        task, 0, 0, None, crop, 20, lambda band, rows: (band[0],))
+                expected = stripdecode._filter_strip(task, full.read(0, 64))[2:63, left:93]
+                self.assertEqual(result[0].tobytes(), expected.tobytes())
+                self.assertEqual(plan.full is not None, left <= 8)
+
+    def test_older_extension_uses_full_affine_frame(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        source = np.arange(89 * 32, dtype=np.uint16).reshape(89, 32)
+        affine = transform.EuclideanTransform(translation=(1.25, -0.7))
+        native = stripdecode._strip_warp
+        old = SimpleNamespace(affine_u16=native.affine_u16, translate_strip=native.translate_strip)
+        with patch.object(stripdecode, '_strip_warp', old):
+            plan, full = self._plans(source, affine, (1.1, -0.2))
+            self.assertIsInstance(plan, stripdecode._Translation)
+            self.assertEqual(plan.read(7, 45).tobytes(), full.read(7, 45).tobytes())
+
+    def test_affine_translate_rejects_invalid_buffers_and_indices(self):
+        native = stripdecode._strip_warp
+        if not hasattr(native, 'affine_translate'):
+            return
+        source = np.ones((9, 33), dtype=np.uint16)
+        plan, _ = self._plans(source, transform.EuclideanTransform(), (0., 0.))
+        out = np.full(source.shape, -1, dtype=np.float32)
+        for index, value in ((0, source[:-1]), (3, 0), (7, plan.affine[-1][:-1]),
+                             (8, np.full(33, 33, 'i4')), (12, np.full(9, -2, 'i4')),
+                             (14, plan.scratch[:-1]), (15, out[:-1])):
+            args = [source, *source.shape, 9, *plan.affine, *plan.x, *plan.y, plan.scratch, out]
+            args[index] = value
+            with self.assertRaises(ValueError):
+                native.affine_translate(*args)
+        np.testing.assert_array_equal(out, -1)
+
     def test_strip_filter_matches_preprocess(self):
         from merlin.analysis.preprocess import DeconvolutionPreprocess
         task = object.__new__(DeconvolutionPreprocess)

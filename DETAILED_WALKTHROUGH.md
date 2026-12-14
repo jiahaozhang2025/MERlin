@@ -151,8 +151,8 @@ their index when the batched writer appends rows.
 
 ### Spatial preprocessing
 
-**`decode_row_strip_height: "auto"`** (default). After chromatic correction,
-Decode applies round translation and local filters one row strip at a time,
+**`decode_row_strip_height: "auto"`** (default). Decode applies chromatic
+correction, round translation and local filters one row strip at a time,
 then feeds each strip to the selected CPU dot-product decoder. Strip boundaries
 include the neighboring rows needed by the spatial filters. Spot extraction
 uses the assembled plane, including spots that cross strip boundaries. Use a
@@ -173,8 +173,28 @@ same two source rows at unit stride. The other pixels use the general affine
 calculation. Each 3200 by 3200 map uses about 2.44 MiB, with up to four maps
 cached per process. Translation still truncates camera data to uint16 where
 required before producing a private float32 strip for the spatial filters.
-Rebuild the native extension when updating an existing checkout, for example
-with `python setup.py build_ext --inplace --force` in the MERlin environment.
+
+For an eligible uint16 channel with affine chromatic correction, Decode
+keeps the camera frame and computes each needed corrected row on demand.
+One double-precision row feeds two horizontally translated rows. At width
+3,200 these three rows occupy 75 KiB. The previous corrected frame alone
+occupied 78.125 MiB per channel. The raw frame, cached map, filter buffers
+and decoder output are separate. Combining the transforms into a single
+resampling would change the interpolation weights.
+
+Both warps depend on image-wide clipping bounds. Decode checks the
+corrected rows against the camera range, then checks translated values
+against the local corrected range after float32 rounding. A round shift
+of at least one pixel on either axis guarantees a zero somewhere in the
+translated frame. Otherwise the lower-bound check includes every column
+in the crop and the full filter halo. If these checks cannot establish
+the same values, Decode computes the full corrected frame once and reuses
+it for the rest of that channel and plane.
+
+Optimize keeps the full corrected frame for double-precision calibration
+patches. Older native builds also keep the full-frame correction. Rebuild
+with `python setup.py build_ext --inplace --force` in the MERlin environment
+to enable streaming with the existing strip settings.
 
 On x86-64 Linux, GCC 8 or later also builds kernels for CPUs with AVX-512F,
 BW, VL and FMA. The extension selects the implementation at import. For
@@ -211,6 +231,28 @@ All 29,451,344 saved rows matched the explicitly configured accelerated
 run at `0ee48f3`, including row order, index, data types and numeric bytes.
 Two fields included per-bit traces. The comparison covered DAX loading
 through HDF5 output with decoded-image export disabled.
+
+For the streaming correction comparison against `9f260c1`, each of these
+four fields ran twice per version, reversing the run order on the second
+pass. Both versions used 256-row strips, four read workers, one CPU core
+and 4 GiB per field. The two fields with traces also wrote threshold
+caches. The table shows means over the eight runs per version.
+
+| Measure per field | Previous main | Streaming | Reduction |
+| --- | ---: | ---: | ---: |
+| Spatial preprocessing with raw images in memory | 7.74 s | 7.05 s | 9.0% |
+| Spatial preprocessing during Decode | 8.40 s | 7.93 s | 5.7% |
+| Complete Decode through barcode writing | 19.49 s | 18.93 s | 2.9% |
+| Mean peak process memory | 2,991 MiB | 2,560 MiB | 14.4% |
+
+The first two rows measure the same stage under different conditions.
+The in-memory test alternated versions on each raw plane and hashed each
+filtered band outside the timer. The integrated measurement subtracts
+foreground reader wait from retrieval time. Seven of eight complete
+runs were faster. Timing varies with file caching and node load. Both
+passes matched all 28 planes of float32 decoder inputs and all 29,451,344
+barcode rows, including the saved traces. The four cached threshold
+columns also matched their source tables.
 
 ### Other decoding options
 

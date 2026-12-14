@@ -64,7 +64,7 @@ static WIDE int vertical_camera(const double *upper, const double *lower,
 
 KERNEL void vertical(const double *upper, const double *lower, int width,
                      double dy, double minimum, double maximum,
-                     int camera, int wide, float *dst) {
+                     int camera, int wide, int clip, float *dst) {
     int x = 0;
 #ifdef HAVE_WIDE_KERNELS
     if (wide && camera) {
@@ -73,15 +73,19 @@ KERNEL void vertical(const double *upper, const double *lower, int width,
 #endif
     if (dy == 0.0) {
         for (; x < width; x++) {
-            dst[x] = finish_pixel(upper[x], minimum, maximum, camera);
+            dst[x] = clip ? finish_pixel(upper[x], minimum, maximum, camera) : (float)upper[x];
         }
     } else {
         for (; x < width; x++) {
             const double value = (1.0 - dy) * upper[x] + dy * lower[x];
-            dst[x] = finish_pixel(value, minimum, maximum, camera);
+            dst[x] = clip ? finish_pixel(value, minimum, maximum, camera) : (float)value;
         }
     }
 }
+
+/* A row provider can supply a temporary double row instead of reading a
+   materialized frame. The direct camera and float paths pass NULL. */
+typedef const void *(*RowReader)(void *context, int row);
 
 #define DEFINE_TRANSLATION(NAME, PIXEL, INTEGER_CAMERA) \
 KERNEL void horizontal_##NAME(const PIXEL *row, int width, const int *left, \
@@ -112,13 +116,17 @@ KERNEL void horizontal_##NAME(const PIXEL *row, int width, const int *left, \
 KERNEL void translate_strip_##NAME(const PIXEL *image, int rows, int width, \
                             const int *left, const int *right, const double *fraction_x, \
                             const int *top, const int *bottom, const double *fraction_y, \
-                            double *scratch, double minimum, double maximum, float *output, int wide) { \
+                            double *scratch, double minimum, double maximum, float *output, int wide, \
+                            RowReader reader, void *context) { \
     /* Check once for a contiguous interior shared by all translated rows. */ \
     int first = 0; \
     while (first < width && left[first] < 0) first++; \
     int stop = first; \
+    /* For integral shifts an affine row's finite neighbor has zero \
+       weight. Include it in the vector loop when it is safe to load. */ \
     while (stop < width && left[stop] - left[first] == stop - first && \
-           right[stop] == left[stop] + 1) stop++; \
+           (right[stop] == left[stop] + 1 || \
+            (reader && fraction_x[stop] == 0.0 && left[stop] < width - 1))) stop++; \
     double *upper = scratch; \
     double *lower = scratch + width; \
     int upper_index = -2; \
@@ -133,19 +141,21 @@ KERNEL void translate_strip_##NAME(const PIXEL *image, int rows, int width, \
                 lower = previous; \
                 lower_index = upper_index; \
             } else { \
-                horizontal_##NAME(a < 0 ? NULL : image + (size_t)a * width, \
+                horizontal_##NAME(a < 0 ? NULL : reader ? reader(context, a) : \
+                                  image + (size_t)a * width, \
                                   width, left, right, fraction_x, first, stop, upper); \
             } \
             upper_index = a; \
         } \
         float *dst = output + (size_t)y * width; \
         if (fraction_y[y] != 0.0 && b != lower_index) { \
-            horizontal_##NAME(b < 0 ? NULL : image + (size_t)b * width, \
+            horizontal_##NAME(b < 0 ? NULL : reader ? reader(context, b) : \
+                              image + (size_t)b * width, \
                               width, left, right, fraction_x, first, stop, lower); \
             lower_index = b; \
         } \
         vertical(upper, lower, width, fraction_y[y], minimum, maximum, \
-                 INTEGER_CAMERA, wide, dst); \
+                 INTEGER_CAMERA, wide, reader == NULL, dst); \
     } \
 }
 
@@ -189,16 +199,17 @@ static WIDE void row_range(const double *row, int width, double *low, double *hi
 KERNEL void warp_affine_u16(const uint16_t *input, int height, int width,
                      const double *matrix, const double *column_x,
                      const double *column_y, const int32_t *blocks,
-                     double *output, double range[2], int wide) {
+                     double *output, double range[2], int wide, int first, int stop) {
     /* Track extrema while each row is still in cache. Bilinear samples of
        uint16 inputs are finite and nonnegative. Parallel accumulators avoid
        a single dependency chain, without changing interpolation arithmetic. */
     double lows[4] = {65536, 65536, 65536, 65536};
     double highs[4] = {0, 0, 0, 0};
-    for (int row = 0; row < height; row++) {
+    blocks += (size_t)first * (width / BLOCK) * 2;
+    for (int row = first; row < stop; row++) {
         const double offset_x = matrix[1] * row;
         const double offset_y = matrix[4] * row;
-        double *result = output + (size_t)row * width;
+        double *result = output + (size_t)(row - first) * width;
         for (int col = 0; col < width; ) {
             /* A block has a single pair of input rows and unit column stride.
                Recreate the fractions in double precision, in the same order
@@ -342,7 +353,8 @@ KERNEL PyObject *affine(PyObject *args, int wide) {
     double range[2];
     Py_BEGIN_ALLOW_THREADS
     warp_affine_u16(views[0].buf, height, width, views[1].buf,
-                    views[2].buf, views[3].buf, views[4].buf, views[5].buf, range, wide);
+                    views[2].buf, views[3].buf, views[4].buf, views[5].buf,
+                    range, wide, 0, height);
     Py_END_ALLOW_THREADS
     release_buffers(views, 6);
     return Py_BuildValue("(dd)", range[0], range[1]);
@@ -350,6 +362,73 @@ KERNEL PyObject *affine(PyObject *args, int wide) {
 
 static PyObject *py_affine_u16(PyObject *self, PyObject *args) {
     return affine(args, 0);
+}
+
+typedef struct {
+    const uint16_t *image;
+    int height, width;
+    const double *matrix, *column_x, *column_y;
+    const int32_t *blocks;
+    double *row;
+    double low, high;
+} AffineRows;
+
+KERNEL const void *read_affine_row(AffineRows *src, int row, int wide) {
+    double range[2];
+    warp_affine_u16(src->image, src->height, src->width, src->matrix,
+                    src->column_x, src->column_y, src->blocks,
+                    src->row, range, wide, row, row + 1);
+    if (range[0] < src->low) src->low = range[0];
+    if (range[1] > src->high) src->high = range[1];
+    return src->row;
+}
+
+static const void *affine_row(void *context, int row) {
+    return read_affine_row(context, row, 0);
+}
+
+KERNEL PyObject *affine_translate(PyObject *args, int wide, RowReader reader) {
+    int height, width, rows;
+    PyObject *objects[13];
+    Py_buffer views[13] = {0};
+    if (!PyArg_ParseTuple(args, "OiiiOOOOOOOOOOOO", &objects[0], &height, &width, &rows,
+                         &objects[1], &objects[2], &objects[3], &objects[4],
+                         &objects[5], &objects[6], &objects[7], &objects[8],
+                         &objects[9], &objects[10], &objects[11], &objects[12])
+        || !valid_shape(height, width) || !valid_shape(rows, width)) {
+        return NULL;
+    }
+    const Py_ssize_t columns = width, strip_rows = rows;
+    const Py_ssize_t lengths[] = {2 * (Py_ssize_t)height * width, 6 * 8,
+                                 8 * columns, 8 * columns, 8 * (Py_ssize_t)height * (width / BLOCK),
+                                 4 * columns, 4 * columns, 8 * columns,
+                                 4 * strip_rows, 4 * strip_rows, 8 * strip_rows,
+                                 24 * columns, 4 * strip_rows * columns};
+    if (!acquire_buffers(objects, views, lengths, 13, 11) ||
+        !valid_indices(views[5].buf, width, width) ||
+        !valid_indices(views[6].buf, width, width) ||
+        !valid_indices(views[8].buf, rows, height) ||
+        !valid_indices(views[9].buf, rows, height)) {
+        release_buffers(views, 13);
+        return NULL;
+    }
+    /* One affine row feeds the translation's two horizontal rows. Report
+       the local range so the caller can check the global clipping rules. */
+    double *scratch = views[11].buf;
+    AffineRows src = {views[0].buf, height, width, views[1].buf, views[2].buf,
+                      views[3].buf, views[4].buf, scratch + 2 * columns, 65536., 0.};
+    Py_BEGIN_ALLOW_THREADS
+    translate_strip_f64(NULL, rows, width, views[5].buf, views[6].buf,
+                        views[7].buf, views[8].buf, views[9].buf, views[10].buf,
+                        scratch, 0., 65536., views[12].buf, wide, reader, &src);
+    Py_END_ALLOW_THREADS
+    release_buffers(views, 13);
+    if (src.low > src.high) src.low = 0.;  /* Entirely outside the image. */
+    return Py_BuildValue("(dd)", src.low, src.high);
+}
+
+static PyObject *py_affine_translate(PyObject *self, PyObject *args) {
+    return affine_translate(args, 0, affine_row);
 }
 
 KERNEL PyObject *translate(PyObject *args, int wide) {
@@ -385,11 +464,11 @@ KERNEL PyObject *translate(PyObject *args, int wide) {
     if (itemsize == 2) {
         translate_strip_u16(views[0].buf, rows, width, views[1].buf, views[2].buf,
                             views[3].buf, views[4].buf, views[5].buf, views[6].buf,
-                            views[7].buf, minimum, maximum, views[8].buf, wide);
+                            views[7].buf, minimum, maximum, views[8].buf, wide, NULL, NULL);
     } else {
         translate_strip_f64(views[0].buf, rows, width, views[1].buf, views[2].buf,
                             views[3].buf, views[4].buf, views[5].buf, views[6].buf,
-                            views[7].buf, minimum, maximum, views[8].buf, wide);
+                            views[7].buf, minimum, maximum, views[8].buf, wide, NULL, NULL);
     }
     Py_END_ALLOW_THREADS
     release_buffers(views, 9);
@@ -601,6 +680,14 @@ static WIDE PyObject *wide_affine(PyObject *self, PyObject *args) {
     return affine(args, 1);
 }
 
+static WIDE const void *wide_affine_row(void *context, int row) {
+    return read_affine_row(context, row, 1);
+}
+
+static WIDE PyObject *wide_affine_translate(PyObject *self, PyObject *args) {
+    return affine_translate(args, 1, wide_affine_row);
+}
+
 static WIDE PyObject *wide_translate(PyObject *self, PyObject *args) {
     return translate(args, 1);
 }
@@ -608,6 +695,7 @@ static WIDE PyObject *wide_translate(PyObject *self, PyObject *args) {
 
 static PyMethodDef methods[] = {
     {"affine_u16", py_affine_u16, METH_VARARGS, "Resample a uint16 image."},
+    {"affine_translate", py_affine_translate, METH_VARARGS, "Correct and translate rows."},
     {"translate_strip", py_translate_strip, METH_VARARGS, "Translate a strip using full-image coordinates."},
     {NULL, NULL, 0, NULL}
 };
@@ -615,6 +703,7 @@ static PyMethodDef methods[] = {
 #ifdef HAVE_WIDE_KERNELS
 static PyMethodDef wide_methods[] = {
     {"affine_u16", wide_affine, METH_VARARGS, "Resample a uint16 image."},
+    {"affine_translate", wide_affine_translate, METH_VARARGS, "Correct and translate rows."},
     {"translate_strip", wide_translate, METH_VARARGS, "Translate a strip."},
     {"filter_band", py_filter_band, METH_VARARGS, "Filter into the cropped decoder band."},
     {"highpass13", py_highpass13, METH_VARARGS, "Subtract a separable 13-tap blur in place."},
