@@ -245,6 +245,62 @@ class BarcodeWriteTest(unittest.TestCase):
                                            frame[frame.index > 48000], check_exact=True)
                     path.unlink()
 
+    @unittest.skipIf(barcodedb._barcode_rows is None, 'requires native row packing')
+    def test_pack_numeric_rows_with_partial_batches(self):
+        # The final record can be unaligned. Check float bit patterns
+        # (including NaNs), duplicate indices, signed and unsigned values.
+        rng = np.random.default_rng(17)
+        for width in (1, 4, 10, 32, 33):
+            values = rng.integers(2**32, size=(width, 19), dtype=np.uint32).view('f4')
+            values[0, :4] = [-0., np.nan, np.inf, -np.inf]
+            ids = rng.integers(-100000, 100000, size=(2, 19), dtype=np.int32)
+            small = rng.integers(65536, size=(3, 19), dtype=np.uint16)
+            for n in (1, 3, 4, 6, 17, 19):
+                expected = np.empty(n, [('index', 'i8'), ('values', 'f4', (width,)),
+                                        ('ids', 'i4', (2,)), ('small', 'u2', (3,))])
+                index = (np.arange(n, dtype='i8') % 5 - 2) * 2**35
+                expected['index'] = index
+                expected['values'] = values[:, :n].T
+                expected['ids'] = ids[:, :n].T
+                expected['small'] = small[:, :n].T
+                out = np.empty((n, expected.dtype.itemsize), 'u1')
+                barcodedb._barcode_rows.pack(out, index, values, ids, small)
+                self.assertEqual(out.tobytes(), expected.tobytes())
+
+    @unittest.skipIf(barcodedb._barcode_rows is None, 'requires native row packing')
+    def test_invalid_packing_buffers(self):
+        pack = barcodedb._barcode_rows.pack
+        out = np.zeros((7, 62), 'u1')
+        vals = np.ones((10, 8), 'f4')
+        ids, small = np.ones((2, 8), 'i4'), np.ones((3, 8), 'u2')
+        index = np.arange(7, dtype='i8')
+        for args in ((out[:-1], index, vals, ids, small),
+                     (out, index, vals[:9], ids, small),
+                     (out, index, vals, ids[:1], small),
+                     (out, index, vals, ids, small.astype('i2')),
+                     (out, index, vals[:, ::-1], ids, small)):
+            with self.assertRaises((BufferError, ValueError)):
+                pack(*args)
+        self.assertFalse(out.any())
+        out.flags.writeable = False
+        with self.assertRaises((BufferError, ValueError)):
+            pack(out, index, vals, ids, small)
+
+    def test_batched_fallback_and_optional_traces(self):
+        source = _plane(traces=True, size=4096 + 8192 + 3)
+        source.index = pd.Index(source.index.to_numpy()[::-1] // 2, name='spot')
+        base = self.db('base', barcode_write_backend='batched')
+        full = self.db('full', barcode_write_backend='batched')
+        lean = self.db('lean', barcode_write_backend='batched')
+        with patch.object(barcodedb, '_barcode_rows', None):
+            base.write_barcodes(source, 5)
+        full.write_barcodes(source, 5)
+        keep = [c for c in source if not c.startswith('intensity_')]
+        lean.write_barcodes(source[keep], 5)
+        expected = base.get_barcodes(5)
+        assert_frame_equal(full.get_barcodes(5), expected, check_exact=True)
+        assert_frame_equal(lean.get_barcodes(5), expected[keep], check_exact=True)
+
     def test_resume_in_both_directions(self):
         for z in (0, 1):
             data = _plane(z)

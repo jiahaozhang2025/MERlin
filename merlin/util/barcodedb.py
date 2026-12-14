@@ -6,6 +6,11 @@ import numpy as np
 from merlin.core import dataset
 from merlin.util import thresholdcache
 
+try:
+    from merlin.util import _barcode_rows
+except ImportError:
+    _barcode_rows = None
+
 
 class BarcodeDB:
 
@@ -230,6 +235,18 @@ def _record_layout(table, frame, types):
     return groups
 
 
+def _can_pack_rows(dtype, layout):
+    """Only use the native interleaver for an exact, packed field layout."""
+    if _barcode_rows is None or len(layout) != 3:
+        return False
+    floats, ids, small = layout
+    expected = np.dtype([('index', np.int64),
+                         (floats[0], np.float32, (len(floats[1]),)),
+                         (ids[0], np.int32, (2,)),
+                         (small[0], np.uint16, (3,))])
+    return dtype == expected
+
+
 def _append_batched(store, frame, types):
     """Write ordinary pandas table records using bounded packing buffers."""
     # Pandas creates or checks the schema and stores the original index
@@ -255,16 +272,24 @@ def _append_batched(store, frame, types):
     columns = [(field, [frame[name].to_numpy(copy=False) for name in names],
                 np.empty((len(names), block), dtype=dtype))
                for field, names, dtype in layout]
+    native = _can_pack_rows(table.dtype, layout)
+    buffers = [scratch for _, _, scratch in columns]
     for start in range(first, len(frame), block):
         stop = min(start + block, len(frame))
         batch = records[:stop - start]
-        batch['index'] = frame.index[start:stop].to_numpy(copy=False)
+        index = frame.index[start:stop].to_numpy(copy=False)
         for field, sources, scratch in columns:
             # Convert contiguous slices, then transpose one small block
             # into the interleaved PyTables rows.
             for row, source in zip(scratch, sources):
                 row[:len(batch)] = source[start:stop]
-            batch[field] = scratch[:, :len(batch)].T
+        if native:
+            _barcode_rows.pack(batch.view(np.uint8).reshape(len(batch), -1),
+                               np.ascontiguousarray(index), *buffers)
+        else:
+            batch['index'] = index
+            for field, _, scratch in columns:
+                batch[field] = scratch[:, :len(batch)].T
         table.append(batch)
     table.flush()
 

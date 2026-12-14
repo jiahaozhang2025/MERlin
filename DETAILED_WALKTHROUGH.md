@@ -169,6 +169,22 @@ settings and `extract_intensity_traces` still apply. Unsupported column or
 index types use pandas. If the table layout is unfamiliar, pandas writes
 only the remaining rows.
 
+When the table has a 64-bit index followed by a float32 block, two
+int32 columns and three uint16 columns, the optional `_barcode_rows`
+extension interleaves a batch in a single pass. NumPy still performs
+all dtype conversions. The extension copies the resulting bits, using
+four-row transposes on SSE2 builds. The writer checks field order, sizes
+and offsets against the HDF5 table, including when appending to existing
+files. Other numeric layouts and installations without this extension
+retain the NumPy packing path. Compression, indexing and HDF5 chunk
+selection are unchanged.
+
+To reduce the number of columns, see
+[Choosing what to store per barcode](docs/analysis/standard.md#choosing-what-to-store-per-barcode).
+Setting `extract_intensity_traces` to false also skips the work of
+assembling and averaging the optional pixel traces. This is independent
+of the choice of writer.
+
 Row labels, including repeated labels across planes, are stored as usual.
 The batched path skips creating the auxiliary PyTables search index for
 new tables. MERlin reads entire tables or selected columns without this
@@ -367,6 +383,43 @@ indices, column types and numeric bytes. Threshold caches matched the
 source tables. Alternating extractors on identical decoded arrays also
 gave identical in-memory columns before the writer's type conversions,
 including 479,695,920 per-bit means per repetition.
+
+The writer comparison used `cf652a3` as the baseline. Both versions
+kept the original columns and compression on each field. Each ran twice,
+reversing the order, on one pinned CPU core with 4 GiB per field. The
+first two rows separate the two acquisitions. Times are seconds per
+seven-plane field.
+
+| Measure | `cf652a3` | Native row packing | Reduction |
+| --- | ---: | ---: | ---: |
+| Writing with 22 traces and threshold cache | 4.70 | 4.48 | 4.7% |
+| Writing without traces or cache | 0.50 | 0.45 | 9.4% |
+| Writing across all fields | 2.60 | 2.46 | 5.2% |
+| Complete Decode across all fields | 17.70 | 17.77 | -0.4% |
+
+Writing took less time in all eight pairs. Complete Decode was faster
+in five, with no overall speedup. The other stages and filesystem
+load varied between runs. Both repetitions matched all 29,451,344 saved
+rows, including the index, column order, numeric bytes and threshold
+cache values.
+
+We also tested reducing output on the **same two fields with 22 traces**.
+All rows below use the updated writer. Storage includes the threshold
+cache where enabled. Each row averages four complete runs.
+
+| Output | Writing | Complete Decode | Storage per field |
+| --- | ---: | ---: | ---: |
+| All 37 columns and cache | 4.48 s | 21.44 s | 1,214 MiB |
+| 15 columns and cache | 1.51 s | 15.63 s | 359 MiB |
+| 15 columns without cache | 1.12 s | 15.29 s | 268 MiB |
+
+All 15 retained columns and indices matched across 21,804,360 rows
+per repetition. Using the same saved bin edges, the blank and coding
+histograms matched. Applying the existing pooled cutoff for the 5% target
+selected the same 877,400 rows with identical retained values.
+These measurements exclude diagnostic image export, threshold fitting
+and filtering from Decode time. A new analysis can omit traces when it
+does not need per-bit values. Older saved tables are unchanged.
 
 ### Other decoding options
 

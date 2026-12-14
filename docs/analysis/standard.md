@@ -85,6 +85,36 @@ The example keeps sampled diagnostic images for preprocessing, decoding
 and filtering. It skips intermediate Optimize TIFFs and starts each
 Decode fragment fresh.
 
+### Choosing what to store per barcode
+
+For calls, positions and adaptive filtering, set
+`"extract_intensity_traces": false` in the **Decode** parameters before a
+fresh run. Decode defaults to false when the key is absent. This example
+explicitly enables traces so that individual readouts can be inspected
+later. Use the same setting for all planes written to a given table.
+
+| Saved on every call in this example | Columns |
+| --- | --- |
+| Identity and assignment | `unique_id`, `barcode_id`, `fov`, `cell_index` |
+| Local and global coordinates | `x`, `y`, `z`, `global_x`, `global_y`, `global_z` |
+| Spot size and signal | `area`, `mean_intensity`, `max_intensity` |
+| Distance to the assigned codeword | `mean_distance`, `min_distance` |
+
+With traces enabled, each readout adds one float32 column. For a 22-bit
+codebook, `intensity_0` through `intensity_21` store the mean normalized
+signal per bit across the pixels in that spot. Those columns add 88 bytes
+to a 62-byte numeric table record including its row index, before
+compression. The 15 common columns cannot reconstruct the per-bit signal.
+Keep traces for readout-level quality checks or downstream models that
+use them. Turning them off skips accumulating and averaging the per-bit
+traces for output. It leaves the codebook and pixel matching unchanged.
+
+Threshold uses `barcode_id`, `mean_intensity`, `min_distance` and `area`.
+Filter05 can select calls with either output. Both settings preserve
+`unique_id` for linking calls to the optional label images.
+
+### Threshold cache
+
 The example enables `"write_threshold_cache": true` in Decode. Each
 `barcode_data_<fov>.h5.threshold` file holds four compressed columns for
 [Threshold](../../DETAILED_WALKTHROUGH.md#barcode-filtering). On the two
@@ -92,6 +122,14 @@ tested acquisitions with per-bit traces, this added about 8% to the
 barcode storage. For less disk use, set the option to `false` or omit it.
 Existing tables work without rerunning Decode. You can delete the
 `.threshold` files after the tasks finish. Keep the original `.h5` tables.
+
+For a single pooled threshold pass without readout-level analysis,
+try turning off both `extract_intensity_traces` and `write_threshold_cache`.
+On the [two dense fields tested](../../DETAILED_WALKTHROUGH.md#verification-on-complete-fields),
+storage fell from 1,214 to 268 MiB per field. With traces off, skipping
+the cache saved 0.34 seconds per field during Decode and added 0.37
+seconds when projecting the threshold histogram. Keep the cache for
+repeated threshold fits if the extra 90 MiB per field is worthwhile.
 
 Separately, `threshold_cache_mb` in Threshold limits the sampled arrays
 kept in memory to 1024 MiB by default. Lower it for smaller workers, or

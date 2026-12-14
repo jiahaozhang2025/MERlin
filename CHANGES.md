@@ -46,6 +46,10 @@ major change was made.
   - `barcode_write_backend` defaults to `batched` for Decode. It writes
     numeric HDF5 tables in bounded batches. Row labels are preserved.
     Select `pandas` to build an auxiliary search index on new tables.
+    Rebuilding the native extensions enables single-pass row packing for
+    standard tables. The [output guide](docs/analysis/standard.md#choosing-what-to-store-per-barcode)
+    explains when the 15 common columns suffice and when to keep per-bit
+    intensities.
 - `softmax_temperature`: Controls optional softmax top-1 probabilities for
   machine-learning and confidence-based workflows.
 - `crop_in_image_space` (default true): Cuts each FOV to its crop region before
