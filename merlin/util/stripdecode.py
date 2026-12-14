@@ -443,11 +443,12 @@ def prepare_plane(task, fov, z, correction, raw_reader=None):
 
 
 def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader=None,
-                 *, prepared=None):
+                 *, prepared=None, direct_traces=False):
     """Decode through row bands and return whole-plane arrays and preprocessing time.
 
     The callback receives a reusable band and its slice in output coordinates.
-    Its returned arrays are copied into the plane before reusing the band.
+    With direct_traces the callback also receives a view of the final
+    trace array. Other outputs are copied before reusing the band.
     Optimize can retain the prepared plane to sample raw neighborhoods later.
     """
     started = perf_counter()
@@ -465,6 +466,7 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
     required_columns = slice(max(0, c0 - halo), min(image_width, c1 + halo))
     processing_seconds = perf_counter() - started
     plane = None
+    traces = np.empty((len(plans), rows, cols), np.float32) if direct_traces else None
     # A flat allocation keeps even the shorter final band contiguous.
     buffer = np.empty(len(plans) * min(height, rows) * cols, dtype=np.float32)
     for row in range(0, rows, height):
@@ -484,13 +486,24 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
             _filter_strip(task, aligned, region=region, out=band[index])
         processing_seconds += perf_counter() - started
 
-        decoded = decode_band(band, slice(row, stop))
+        region_rows = slice(row, stop)
+        trace_view = traces[:, region_rows, :] if direct_traces else None
+        if direct_traces:
+            decoded = decode_band(band, region_rows, trace_view)
+        else:
+            decoded = decode_band(band, region_rows)
         if plane is None:
-            plane = tuple(None if data is None else
+            plane = tuple(traces if i == 2 and traces is not None else
+                          None if data is None else
                           np.empty((*data.shape[:-2], rows, cols), dtype=data.dtype)
-                          for data in decoded)
+                          for i, data in enumerate(decoded))
         for full, part in zip(plane, decoded):
-            if full is not None:
-                full[..., row:stop, :] = part
+            if full is None:
+                continue
+            # A sparse fallback can return an independent trace array,
+            # even after some blocks have written to the shared plane.
+            if full is traces and part is trace_view:
+                continue
+            full[..., region_rows, :] = part
         del band, decoded
     return plane, processing_seconds

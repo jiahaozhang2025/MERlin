@@ -13,11 +13,37 @@
 #define MAX_BITS 64
 #define LANES 64
 
+/* For ordinary calibration values, bracket the exact division with two
+   products. If both round to the same float32 value, the quotient must
+   round there too. Otherwise divide this group exactly as before. */
+static WIDE inline __m256 calibrate8(const float *src, __m512d offset,
+                                     __m512d reciprocal, __m512d scale) {
+    __m512d a = _mm512_sub_pd(_mm512_cvtps_pd(_mm256_loadu_ps(src)), offset);
+    __m512d q = _mm512_mul_pd(a, reciprocal);
+    /* 2^-49 is 16 times the unit roundoff in double precision. This
+       covers the reciprocal, product, endpoint and division roundings.
+       The bounds below keep nonzero finite intermediates normal. */
+    __m256 lower = _mm512_cvtpd_ps(_mm512_mul_pd(q, _mm512_set1_pd(1.0 - 0x1p-49)));
+    __m256 upper = _mm512_cvtpd_ps(_mm512_mul_pd(q, _mm512_set1_pd(1.0 + 0x1p-49)));
+    if (_mm256_movemask_ps(_mm256_cmp_ps(lower, upper, _CMP_NEQ_UQ)))
+        return _mm512_cvtpd_ps(_mm512_div_pd(a, scale));
+    return lower;
+}
+
 /* Keep NumPy's float64 calibration, then round to float32 before squaring.
    Accumulate along the slow (bit) axis in order, without FMA contraction. */
 static WIDE void normalize(const float *image, size_t stride,
                            const double *scale, const double *bg,
                            float *traces, float *norms, size_t bits, size_t n) {
+    double reciprocals[MAX_BITS];
+    for (size_t b = 0; b < bits; b++) {
+        /* A float32 input minus a background in this range is zero or
+           has ample exponent headroom even after scaling. */
+        double offset = fabs(bg[b]);
+        int ordinary = scale[b] >= 0x1p-64 && scale[b] <= 0x1p64 &&
+                       (offset == 0.0 || (offset >= 0x1p-256 && offset <= 0x1p256));
+        reciprocals[b] = ordinary ? 1.0 / scale[b] : 0.0;
+    }
     for (size_t pos = 0; pos < n; pos += 256) {
         size_t count = n - pos < 256 ? n - pos : 256;
         float *mag = norms + pos;
@@ -26,13 +52,31 @@ static WIDE void normalize(const float *image, size_t stride,
             const float *src = image + b * stride + pos;
             float *dst = traces + b * n + pos;
             const double s = scale[b], offset = bg[b];
-            for (size_t i = 0; i < count; i++) {
+            size_t i = 0;
+            if (reciprocals[b] != 0.0) {
+                __m512d off = _mm512_set1_pd(offset), divisor = _mm512_set1_pd(s);
+                __m512d inv = _mm512_set1_pd(reciprocals[b]);
+                for (; i + 8 <= count; i += 8) {
+                    __m256 x = calibrate8(src + i, off, inv, divisor);
+                    _mm256_storeu_ps(dst + i, x);
+                    __m256 sum = _mm256_add_ps(_mm256_loadu_ps(mag + i), _mm256_mul_ps(x, x));
+                    _mm256_storeu_ps(mag + i, sum);
+                }
+            }
+            for (; i < count; i++) {
                 float x = (float)(((double)src[i] - offset) / s);
                 dst[i] = x;
                 mag[i] += x * x;
             }
         }
-        for (size_t i = 0; i < count; i++)
+        size_t i = 0;
+        for (; i + 16 <= count; i += 16) {
+            __m512 sum = _mm512_loadu_ps(mag + i);
+            __mmask16 zero = _mm512_cmp_ps_mask(sum, _mm512_setzero_ps(), _CMP_EQ_OQ);
+            _mm512_storeu_ps(mag + i, _mm512_mask_mov_ps(
+                _mm512_sqrt_ps(sum), zero, _mm512_set1_ps(1.0f)));
+        }
+        for (; i < count; i++)
             mag[i] = mag[i] == 0.0f ? 1.0f : sqrtf(mag[i]);
         for (size_t b = 0; b < bits; b++) {
             float *dst = traces + b * n + pos;

@@ -30,6 +30,11 @@ major change was made.
     default to `dot_product_backend` set to `sparse`, with a native kernel
     for four on-bits per word and a blocked PyTorch fallback. Tasks requesting
     a GPU, tiling or other metrics retain their previous matching path.
+  - The sparse kernel uses reciprocal multiplication for calibration when
+    two bounds give the same float32 result. Ambiguous groups use division.
+    Strip decoding writes optional per-bit traces into the final plane,
+    avoiding an intermediate copy. Rebuild the native extension to use
+    the new calibration kernel.
   - `decode_chunk_size` defaults to 2,048 traces for `sparse` and 8,192 for
     other backends. Explicit and saved chunk sizes are preserved.
   - `spot_extraction_backend` defaults to `grouped`. It reuses the pixels

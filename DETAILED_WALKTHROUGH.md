@@ -75,6 +75,23 @@ same order, keeping the first winner on ties. Only the best score per pixel
 is converted to a distance with PyTorch. This avoids building the full
 similarity matrix. A scratch buffer holds at most 8,192 traces.
 
+Calibration uses one float64 reciprocal per channel and block. Multiplying
+by a rounded reciprocal can put a value on the wrong side of a float32
+rounding boundary. For each group of eight pixels, the native kernel rounds
+two bounds around the product to float32. When both bounds agree for all
+eight pixels, that result is also the rounded quotient. If any pair differs,
+the group uses float64 division. The relative margin of `2^-49` covers the
+roundings of the reciprocal, multiplication, bounds and reference division.
+Extreme calibration values and short tails use division directly. The norm
+still accumulates in bit order, with a vector square root for full groups.
+The codeword scores, tie rule and PyTorch distance calculation are unchanged.
+
+With intensity traces enabled, Decode gives each sparse strip a view into
+the final trace plane. Each block writes its normalized traces into that
+view. If a strip switches to blocked PyTorch after processing some blocks,
+the returned traces replace the entire strip. Without traces, Decode keeps
+only the temporary block and the per-pixel outputs.
+
 The native path requires a Linux x86-64 build with GCC 8 or later, AVX-512F
 at runtime, PyTorch, 4 to 64 channels, contiguous float32 images, and
 contiguous float64 calibration arrays. Use it on already filtered data
@@ -287,6 +304,33 @@ All eight complete runs were faster. Mean peak process memory was similar
 at 2,548 and 2,555 MiB. Both repetitions matched the filtered decoder inputs
 and saved barcode rows bit for bit, including the optional intensity traces.
 The cached threshold columns matched the corresponding barcode tables.
+
+The pixel decoder comparison used `7336c52` as its baseline. Both versions
+used the tiled Gaussian filter and the same sparse matching kernel. Each
+version ran twice on each of the four fields with the order reversed,
+one pinned CPU core and 4 GiB per field. The two trace fields also wrote
+threshold caches. Times below are seconds per field from this comparison.
+
+| Measure | `7336c52` | Updated | Time saved |
+| --- | ---: | ---: | ---: |
+| Calibration, normalization and trace writes | 2.65 | 2.20 | 0.45 |
+| Matching, distances and thresholds | 2.10 | 2.11 | −0.01 |
+| Remaining pixel work including plane assembly | 1.10 | 0.26 | 0.84 |
+| Total pixel decoding | 5.85 | 4.58 | 1.28 |
+| Complete Decode through barcode writing | 20.94 | 19.87 | 1.07 |
+
+The first three rows partition the pixel timer. Savings use unrounded
+means. Pixel decoding fell by 29.2% on the fields with traces and 10.7%
+on the other fields. All eight pixel timings improved. Seven of the
+eight complete runs were faster, with 5.1% less wall time on average.
+Node activity and filesystem caching affect the complete run. Use the
+paired baseline for each comparison when evaluating a change.
+
+Both repetitions matched all labels, magnitudes and distances for
+269,360,000 pixels, all 2,772,000,000 returned trace values and all
+29,451,344 saved barcode rows bit for bit. Separate numerical tests
+covered calibration values near rounding boundaries and a blocked
+fallback that replaces partially written traces.
 
 ### Other decoding options
 

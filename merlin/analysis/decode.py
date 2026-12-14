@@ -1098,17 +1098,19 @@ class Decode(BarcodeSavingParallelAnalysisTask):
         if stripHeight:
             decodeTimings = {}
 
-            def decode_band(images, rows):
+            def decode_band(images, rows, trace_output=None):
                 mask = None if decodeMask is None else decodeMask[rows]
                 decoded = decoder.decode_pixels(images, scaleFactors, backgrounds,
-                                                decodeMask=mask, **decodeOptions)
+                                                decodeMask=mask, _traceOutput=trace_output,
+                                                **decodeOptions)
                 for stage, seconds in decoder.last_decode_timings.items():
                     decodeTimings[stage] = decodeTimings.get(stage, 0.0) + seconds
                 return decoded
 
             (di, pm, npt, d), preprocessingSeconds = stripdecode.decode_plane(
                 preprocessTask, fov, zIndex, chromaticCorrector, crop, stripHeight,
-                decode_band, raw_reader=rawReader)
+                decode_band, raw_reader=rawReader,
+                direct_traces=accumulatePixelTraces and backend == 'sparse')
             decoder.last_decode_timings = decodeTimings
             # The stages are interleaved. Keep the existing timing buckets
             # by adding up preprocessing intervals across all the strips.

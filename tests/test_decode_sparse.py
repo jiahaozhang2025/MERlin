@@ -43,6 +43,77 @@ class SparseDecodeTest(unittest.TestCase):
                 np.testing.assert_array_equal(x.view('u4'), y.view('u4'))
         return result
 
+    @unittest.skipUnless(hasattr(decoding._sparse_decode, 'normalize'), 'requires AVX-512 kernel')
+    def test_reciprocal_guard_and_calibration_tails(self):
+        # A bare reciprocal changes the float32 result for this halfway case.
+        value, divisor = 1.015625, 1.0156193701862437
+        self.assertNotEqual(np.float32(value / divisor), np.float32(value * (1.0 / divisor)))
+        scales = np.array([divisor, 1., 2. ** 64, 2. ** -64, 2. ** 80, 2. ** -80, 0.93, 1.2])
+        bg = np.array([0., 0., 0., 0., 0., 0., -0.32, 2. ** -300])
+        for n in (7, 8, 15, 16, 255, 256, 513, 8192):
+            with self.subTest(n=n):
+                pixels = self.rng.uniform(-2, 2, (8, n + 7)).astype('f4')
+                pixels[0, 3::3] = value
+                pixels[2] *= np.float32(2. ** -70)
+                pixels[3] *= np.float32(2. ** -64)
+                pixels[5] *= np.float32(2. ** -80)
+                pixels[:, 4] = 0
+                traces = np.empty((8, n), 'f4')
+                mag = np.empty(n, 'f4')
+                decoding._sparse_decode.normalize(pixels, 3, scales, bg, traces, mag)
+                expected = ((pixels[:, 3:3+n] - bg[:, None]) / scales[:, None]).astype('f4')
+                norms = np.sqrt(np.sum(expected * expected, axis=0))
+                norms[norms == 0] = 1
+                expected /= norms
+                np.testing.assert_array_equal(mag.view('u4'), norms.view('u4'))
+                np.testing.assert_array_equal(traces.view('u4'), expected.view('u4'))
+
+    @unittest.skipUnless(hasattr(decoding._sparse_decode, 'match'), 'requires AVX-512 kernel')
+    def test_sparse_trace_plane_view(self):
+        images = self.rng.random((22, 69, 143), dtype=np.float32)
+        plane = np.full((22, 77, 143), -1., dtype='f4')
+        view = plane[:, 3:72]
+        expected = self.model.decode_pixels(images, lowPassSigma=0, dotProductBackend='blocked')
+        actual = self.model.decode_pixels(images, lowPassSigma=0, dotProductBackend='sparse',
+                                          _traceOutput=view)
+        self.assertIs(actual[2], view)
+        for a, b in zip(actual, expected):
+            np.testing.assert_array_equal(a.view('u4'), b.view('u4'))
+        np.testing.assert_array_equal(plane[:, :3], -1.)
+        np.testing.assert_array_equal(plane[:, 72:], -1.)
+        for invalid in (images, view[:, :, ::-1], plane, view.astype('f8')):
+            with self.assertRaises(ValueError):
+                self.model.decode_pixels(images, lowPassSigma=0, dotProductBackend='sparse',
+                                         _traceOutput=invalid)
+
+    def test_strip_fallback_replaces_partial_trace_writes(self):
+        from types import SimpleNamespace
+        from merlin.util import stripdecode
+        images = self.rng.random((22, 65, 143), dtype=np.float32)
+        task = SimpleNamespace(_highPassSigma=0, _lowPassSigma=0, _highPassClip=False)
+        plans = [SimpleNamespace(image=x, read=lambda a, b, x=x: x[a:b]) for x in images]
+        seen = []
+
+        def band(data, rows, destination):
+            # One active pixel forces the blocked fallback after normalization.
+            mask = np.ones(data.shape[1:], dtype=bool)
+            if rows.start == 32:
+                mask.ravel()[1:] = False
+            opts = dict(lowPassSigma=0, decodeMask=mask, decodeChunkSize=2048)
+            reference = self.model.decode_pixels(data, dotProductBackend='blocked', **opts)
+            result = self.model.decode_pixels(data, dotProductBackend='sparse',
+                                              _traceOutput=destination, **opts)
+            if result[2] is not destination:
+                destination.fill(np.nan)
+            seen.append(reference[2].copy())
+            return result
+
+        with patch.object(stripdecode, '_load_plans', return_value=plans):
+            result, _ = stripdecode.decode_plane(task, 0, 0, None, None, 32, band,
+                                                  direct_traces=True)
+        expected = np.concatenate(seen, axis=1)
+        np.testing.assert_array_equal(result[2].view('u4'), expected.view('u4'))
+
     def test_unavailable_extension(self):
         images = self.rng.random((22, 7, 61), dtype=np.float32)
         with patch.object(decoding, '_sparse_decode', None):

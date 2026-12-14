@@ -324,7 +324,8 @@ class PixelBasedDecoder(object):
         return best_indices, best_dists, top1_probability
                        
     def _try_sparse_decode(self, images, scales, backgrounds, distanceThreshold,
-                           magnitudeThreshold, decodeMask, chunkSize, returnTraces):
+                           magnitudeThreshold, decodeMask, chunkSize, returnTraces,
+                           traceOutput=None):
         """Match normalized weight-four codewords, or defer to blocked Torch."""
         if not hasattr(_sparse_decode, 'match'):
             return None
@@ -355,7 +356,18 @@ class PixelBasedDecoder(object):
         decoded = np.empty(size, np.int32)
         magnitudes = np.empty(size, np.float32)
         distances = np.empty(size, np.float32)
-        normalized = np.empty_like(pixels) if returnTraces else None
+        normalized = None
+        if returnTraces:
+            # A band can be a view into the final trace plane. Each channel
+            # has contiguous rows, with a gap before the next channel.
+            if traceOutput is None:
+                traceOutput = np.empty_like(images)
+            elif (traceOutput.shape != images.shape or traceOutput.dtype != np.float32
+                  or not traceOutput.flags.writeable or not traceOutput[0].flags.c_contiguous
+                  or traceOutput.strides[0] < size * traceOutput.itemsize
+                  or np.may_share_memory(traceOutput, images)):
+                raise ValueError("Invalid sparse trace destination")
+            normalized = traceOutput.reshape(bits, size)
         scaleSeconds = matchSeconds = 0.0
         # Bound the working set even when called on a whole plane.
         blockSize = 8192
@@ -397,7 +409,7 @@ class PixelBasedDecoder(object):
         self.last_decode_timings.update(
             scale_normalize_seconds=scaleSeconds, decode_core_seconds=matchSeconds)
         return (decoded.reshape(rows, cols), magnitudes.reshape(rows, cols),
-                normalized.reshape(images.shape) if returnTraces else None,
+                traceOutput if returnTraces else None,
                 distances.reshape(rows, cols))
 
     def _decode_dot_product_blocks(
@@ -478,8 +490,12 @@ class PixelBasedDecoder(object):
                       tilingNumThreads = 1,
                       neighborNumJobs = -1,
                       tilingOverlap = None,
-                      dotProductBackend: str = 'torch'):
+                      dotProductBackend: str = 'torch',
+                      _traceOutput=None):
         """Assign barcodes to the pixels in the provided image stock.
+
+        _traceOutput is an internal destination for sparse strip decoding.
+        Other backends return their own traces, including on fallback.
 
         Each pixel is assigned to the nearest barcode from the codebook if
         the distance between the normalized pixel trace and the barcode is
@@ -682,7 +698,7 @@ class PixelBasedDecoder(object):
             if dotProductBackend == 'sparse':
                 result = self._try_sparse_decode(
                     imageData, scaleFactors, backgrounds, distanceThreshold,
-                    magnitudeThreshold, decodeMask, chunkSize, accumulatePixelTraces)
+                    magnitudeThreshold, decodeMask, chunkSize, accumulatePixelTraces, _traceOutput)
                 if result is not None:
                     return result
             return self._decode_dot_product_blocks(
