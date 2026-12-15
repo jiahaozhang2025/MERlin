@@ -16,6 +16,7 @@ analysis parameters take precedence. No raw image conversion is needed.
 | Decode parameter | Default | When the default changes behavior |
 | --- | --- | --- |
 | `decode_row_strip_height` | `"auto"` | Use 256 rows for eligible CPU preprocessing. Otherwise use full planes. |
+| `single_pass_warp` | `false` | Keep both interpolations. [Enabling one pass](#single-pass-warp) can change filtered barcode calls. |
 | `decode_read_threads` | `4` | Read ahead for sequential strips with local DAX files. |
 | `dot_product_backend` | `"sparse"` for untiled CPU dot products | Other metrics, tiled tasks and GPU requests default to `"torch"`. |
 | `decode_chunk_size` | `2048` for sparse, `8192` otherwise | Limits the similarity matrix in the fallback and controls the single-trace rounding check. |
@@ -204,7 +205,39 @@ assignments stays a full array. A unit-step RangeIndex needs only a
 start and a count. Other row indices are stored explicitly, including
 repeated labels.
 
-Each varying column has its own compressed array. With Blosc LZ4,
+New compact and packed files use schema version 3. The default
+`barcode_summary` setting for these writers is `filter`. It retains
+`mean_intensity`, `min_distance` and `area`, omitting `max_intensity`
+and `mean_distance`. The result has 13 columns plus optional readout
+traces. Set `barcode_summary` to `full` to keep both extra summaries.
+These choices apply to storage. The pixel matcher and the rules for
+filtering spots stay the same.
+
+On fresh Decode runs, the filter summary skips the peak magnitude and
+distance sum during spot extraction. The native reducer allocates two
+summary columns instead of four. Optional traces follow the two summaries
+in the same bit order. The NumPy fallback skips the same reductions.
+An older native extension can still supply the four summaries. Full
+summaries and resumable Decode runs keep the original reductions.
+
+With SimpleGlobalAlignment, Decode can pass the scale and offsets
+directly to a new compact or packed file. It skips the full centroid
+matrix, coordinate projection and verification arrays. The reader
+multiplies the full-frame local pixel coordinate by the pixel size in
+microns and adds the stage offset. It uses the aligner's float32
+coefficients, float64 arithmetic and a final float32 cast. Tile offsets
+and crop margins are already included in the saved local x and y.
+
+Custom aligners, resumable runs and callers supplying explicit global
+coordinates still use the checked path. For each batch, the writer
+tests the simple transform independently on x and y. If every stored
+bit matches, it saves the coefficients. A single difference keeps the
+entire axis explicit. This also preserves adjusted centroids.
+The reader uses only the saved coefficients, including when it reads
+global coordinates alone or returns just the rows selected by the filter.
+Global z keeps its own value, usually one scalar per plane.
+
+Other varying columns have their own compressed arrays. With Blosc LZ4,
 the optional per-bit intensity columns use bit shuffle. This rearranges
 bits before compression and preserves the original float32 values.
 Threshold can read its four columns directly. The pooled filter builds
@@ -218,6 +251,30 @@ file keeps its layout. Compact appends require dense numeric columns
 with a consistent schema and int64 row labels. The writer publishes a
 group after writing its arrays. A retry can discard an incomplete group
 without discarding earlier complete batches.
+
+**`barcode_write_backend: packed`** (opt-in). This compact layout
+can store sparse intensity traces without compressing the zeros
+in every record. Within each batch, a packed float32 column uses a
+uint32 array named `pN` in place of the ordinary `cN` array. The first
+`ceil(rows / 32)` words hold one bit per row, least significant bit
+first. A set bit consumes the next uint32 payload word. A clear bit
+restores a positive zero. This preserves signed zeros, NaN payloads and
+all finite values without a threshold or a precision change.
+
+The writer uses this representation only when there are at least
+32 entries and the bitmap plus payload takes at most 80% of the raw
+column size. This is a heuristic relative to uncompressed values.
+Dense columns still use the compact writer's usual compression. Fields
+without traces cannot benefit from packing. Version 1 and 2 files retain
+their original layout and summaries on append. Older readers reject
+version 3, so upgrade all readers before using it.
+
+The optional native extension packs and expands 32 values at a time
+on supported AVX-512 processors. A scalar loop handles other processors
+and short tails. NumPy can also encode and restore the same words.
+Column projections for Threshold skip the trace data entirely. See the
+[packed example](docs/analysis/standard.md#packing-sparse-intensity-traces)
+for a configuration that retains every readout without a threshold cache.
 
 ### Spatial preprocessing
 
@@ -236,7 +293,21 @@ FFT filtering, global threshold subtraction, deconvolution, boundary smoothing,
 and hot-pixel correction disabled. For a one-core job set
 `per_z_slice_num_threads: 1` and `torch_num_threads: 1`.
 
-Strip decoding keeps chromatic correction and round translation as two
+Each strip needs extra rows above and below it for the filters. The
+sigma-3 high-pass needs six rows on each side and the optional sigma-1
+low-pass adds two. Adjacent strips therefore share 12 or 16 rows. Before
+filtering can overwrite those pixels, Decode saves the translated float32
+rows for each readout. It fills the next strip with those rows and only
+translates the missing rows. Each filter sees its original full neighborhood.
+The last short strip can sometimes come entirely from the saved rows.
+
+For 22 readouts at width 3,200 the extra storage is 3.22 or 4.30 MiB per
+active plane. The working strip is shared across readouts. Single-strip
+planes, unfiltered inputs and overlaps wider than a strip skip the cache.
+This also applies to the strip pass on prepared Optimize planes. The
+double-precision calibration patches still use the original source data.
+
+By default, strip decoding keeps chromatic correction and round translation as two
 separate bilinear interpolations. For a shared color transform it caches
 the source origin of each group of 32 consecutive pixels that samples the
 same two source rows at unit stride. The other pixels use the general affine
@@ -278,7 +349,8 @@ if fewer than 13 rows are available, or if the CPU lacks these instructions.
 
 For a horizontally flipped uint16 camera frame, a contiguous reversal
 prepares the source for interpolation. On supported AVX-512 CPUs the
-affine warp reduces each row's extrema in parallel. The translation
+affine warp tracks minima and maxima for four independent groups of eight
+pixels, then combines those bounds for the row. The translation
 clips groups of eight camera samples in double precision and truncates
 them before conversion to float32.
 
@@ -306,6 +378,86 @@ time. It alternates loading pixels directly and shifting neighboring
 vectors already in registers. The vertical pass processes four vectors
 together. These changes keep the per-pixel arithmetic order checked
 against OpenCV. Rebuild the native extension to pick up the new kernels.
+
+### Single-pass warp
+
+**`single_pass_warp` (Decode only, default `false`).** Set this boolean to
+`true` to apply one bilinear interpolation to a chromatically corrected
+readout. Both transforms map output coordinates back into the input frame.
+Decode applies the round translation to the output coordinate, then the
+chromatic transform, and samples the raw camera image at that location.
+Readouts without a chromatic transform use the original translation.
+Optimize and its calibration patches are unchanged.
+
+One interpolation changes the effective blur and can change spot boundaries,
+intensity and barcode calls. Use separate Decode outputs when comparing
+settings and refit the adaptive threshold for a new analysis. An omitted or
+false setting keeps the original sampling rule and fallback behavior.
+When explicitly enabled, this option requires the native row-strip path
+with affine correction, 2D uint16 corrected channels and round translations.
+Decode stops with an error on incompatible inputs to keep the sampling rule
+consistent across planes. Rebuild the extension with
+`python setup.py build_ext --inplace --force` in the MERlin environment.
+
+The prototype was tested on 12 LOW fields, seven planes per field, one
+CPU core and 4 GiB, using the 13-column compact output. Over 24 paired
+comparisons, complete Decode averaged 15.04 s with two passes and 14.68 s
+with one. With a fixed filter, one pass kept 4,855,168 calls compared with
+4,865,446 for two passes. Only 94.66% of two-pass calls matched a one-pass
+call with the same field, z plane and barcode ID within one pixel.
+Independent filter fits at a nominal 5% misidentification target produced
+3.15% more calls with one pass. When fitting on six fields and scoring
+the other six in both directions, estimated misidentification was 5.62%
+for two passes and 5.52% for one. These comparisons measure agreement
+and blank-based estimates on one acquisition.
+
+### Decode speed across versions
+
+We timed Decode from reading the raw DAX frames to closing the barcode
+file. With one CPU core and 4 GiB, the two fields with 22 intensity
+traces and a threshold cache averaged 19.30 s each. The other two fields,
+with neither output, averaged 12.93 s. Each had seven planes, 22 readouts
+and a 3,200 × 3,200 camera.
+The acquisitions also differed in spot density and preprocessing.
+
+| Comparison | Earlier | Updated | Speedup |
+| --- | ---: | ---: | ---: |
+| Four complete fields, mean per field against `dd553a0` | 16.18 s | 16.11 s | 1.004× |
+| Two complete fields, sum against archived `dbf4275` | 402.25 s | 32.35 s | 12.44× |
+| Four 768 × 768 regions, mean per region against `dbf4275` | 7.253 s | 1.315 s | 5.52× |
+| Same regions against the upstream fork point `15ce55f` | 54.365 s | 1.315 s | 41.35× |
+
+The first comparison ran each field twice per version in opposite
+orders. Both versions used two interpolations, the batched writer and
+the same columns per field. The updated version took 0.4% less time
+overall and finished sooner in 4 of 8 pairs. The difference in total time
+is within run-to-run variation. With images in memory, spatial preprocessing
+went from 6.33 to 6.14 s per field.
+Both repetitions matched all 5,925,920,000 filtered float32 inputs and
+29,451,344 saved rows, including row order, indices, types and numeric
+bytes.
+
+The second comparison uses the two fields with archived full-plane
+PyTorch timings from before CPU acceleration. The original jobs needed
+more than 6 GiB of memory and ran on a different day with an 8 GiB
+allocation. The updated jobs used 4 GiB, retained the same output
+columns and added a threshold cache on the trace field. All 14,734,448
+rows matched. This measures elapsed
+time across runs, including changes in storage conditions. Both full
+comparisons exclude decoded-image export and cross-plane deduplication.
+
+For the last two rows, all three versions ran on the same CPU core per
+field with 4 GiB, rotating the order across seven planes. Each read the
+same locally staged camera region and wrote all 22 traces. Staging the
+DAX data was outside the timer. The pre-acceleration version and the
+updated one agreed on every pixel label and all 1,834,314 saved rows.
+**The upstream comparison measures different workflows.** Aaron's
+implementation handles chromatic correction and clipping differently.
+Pixel labels differed at 67.87% of locations. The time ratio cannot be
+interpreted as a speedup at equal output.
+
+These timings cover Decode only. [Optimize](#optimize) and
+[barcode filtering](#barcode-filtering) have separate benchmarks.
 
 ### Verification on complete fields
 
@@ -357,6 +509,40 @@ All eight complete runs were faster. Mean peak process memory was similar
 at 2,548 and 2,555 MiB. Both repetitions matched the filtered decoder inputs
 and saved barcode rows bit for bit, including the optional intensity traces.
 The cached threshold columns matched the corresponding barcode tables.
+
+**Reusing translated rows.** We tested the overlap cache and parallel
+range check against the previous local implementation on four fields
+from two datasets. We reversed the run order for each field. Standard
+Decode used batched output and retained traces on the two dense fields.
+A separate test on those two fields used the 13-column compact writer.
+Each job had one pinned CPU core and 4 GiB. Times are mean seconds per
+seven-plane field.
+
+| Measurement | Before | After | Time saved | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Warp and translation with resident images | 2.855 | 2.618 | 8.3% | 8/8 |
+| Spatial preprocessing with resident images | 6.402 | 6.231 | 2.7% | 8/8 |
+| Spatial preprocessing during standard Decode | 7.469 | 7.281 | 2.5% | 6/8 |
+| Complete standard Decode | 17.253 | 17.084 | 1.0% | 6/8 |
+| Spatial preprocessing during compact Decode | 7.225 | 7.074 | 2.1% | 4/4 |
+| Complete compact Decode | 12.852 | 12.629 | 1.7% | 4/4 |
+
+The first two rows came from a separate test with the same raw planes
+in memory. The warp timer covers the translation and corrected-row
+readers. The wider spatial timer includes setup, copying the overlap
+and filtering. Complete Decode includes loading through barcode file
+close, with image export disabled. The stages overlap in scope.
+File-read delays varied, especially on the first pass.
+
+Both passes matched all 5,925,920,000 filtered float32 input values and
+29,451,344 standard barcode rows, including indices, order, dtypes and
+intensity traces. The compact test also matched all 21,804,360 rows
+and the same 877,400 passing calls at the saved pooled cutoff.
+
+We also tested storing the two interpolation fractions at every pixel.
+This added 156.25 MiB per 3,200 × 3,200 transform. On one plane from each
+dataset, corrected readouts took 3.0% and 1.2% longer even after excluding
+cache construction. Decode continues to compute the fractions on demand.
 
 The pixel decoder comparison used `7336c52` as its baseline. Both versions
 used the tiled Gaussian filter and the same sparse matching kernel. Each
@@ -495,6 +681,77 @@ and all 21,804,360 rows in the 37-column runs, including row order,
 indices, dtypes and numeric bytes. The two dense fields gave identical
 blank and coding histograms and the same 877,400 selected calls
 at the saved pooled cutoff for the 5% target.
+
+**Packed traces.** On the two dense fields, 186,090,986 of 479,695,920
+per-bit measurements were exact positive zeros (38.8%). The table below
+compares the compact writer from `dd553a0` with the packed writer on these
+fields. Both save the same 37 columns. Each field ran in both A–B–C and
+C–B–A order on a single CPU core with 4 GiB. The middle run always used
+compact storage without a cache. Times are means per seven-plane field.
+
+| Measurement | A compact with cache | B compact without cache | C packed without cache |
+| --- | ---: | ---: | ---: |
+| Write barcodes | 2.70 s | 2.42 s | 1.53 s |
+| Complete Decode through file close | 18.56 s | 17.98 s | 17.43 s |
+| Total storage | 1,152 MiB | 1,062 MiB | 847 MiB |
+| Full read | 2.10 s | 2.51 s | 1.20 s |
+| Select and gather passing calls | 1.82 s | 1.83 s | 1.05 s |
+
+With the cache off in both runs, packing reduced mean write time by
+37.0% and file size by 20.2%. Actual gains depend on the fraction of
+zeros and storage performance. The read and selection timings were
+measured separately. Decode excluded image export, and selection
+excluded writing filtered tables. Every repetition matched all 37
+columns and row indices over 21,804,360 calls. The threshold histograms
+matched and the existing pooled cutoff selected the same 877,400 calls,
+including all per-bit values.
+
+**Filter summaries and global coordinates.** The previous two comparisons
+used both signal and distance summaries. For the following comparison,
+the new writers kept only the summaries used for filtering, and derived
+global x and y wherever the calculated coordinates matched exactly.
+Both layouts disabled the threshold cache. The same two dense fields
+ran twice in reversed order on one core with 4 GiB per job. Times are
+mean seconds per seven-plane field, including an unusually slow 1.21 s
+compact write.
+
+| Measurement | Compact 15 → 13 columns | Packed 37 → 35 columns |
+| --- | ---: | ---: |
+| Storage (MiB) | 258.7 → 141.3 | 847.4 → 729.9 |
+| Barcode writing | 0.869 → 0.825 | 1.413 → 1.343 |
+| Complete Decode | 13.90 → 13.74 | 16.95 → 17.01 |
+| Read all retained columns | 0.546 → 0.394 | 0.758 → 0.700 |
+| Select and gather passing calls | 0.696 → 0.588 | 0.967 → 0.859 |
+
+The two unused summaries accounted for 69.4 MiB per field. Global x and y
+accounted for another 48.0 MiB. The compact file shrank by 45.4%, while
+the packed file with all 22 traces shrank by 13.9%. Total Decode time
+changed little. Each repetition matched every retained value, including
+all six coordinates over 21,804,360 rows. The threshold histograms and
+the 877,400 calls selected at the saved pooled cutoff also matched.
+
+**Skipping unused spot calculations.** We repeated the two-field test
+with the same 13- and 35-column formats on both sides. The baseline
+calculated all four summaries and global x and y before writing. The
+new path computes only mean intensity and minimum distance, and saves
+the standard alignment transform directly. Each field ran in both
+orders on one core with 4 GiB. Times are mean seconds per seven-plane
+field, with the threshold cache and image export disabled.
+
+| Stage | Compact 13 | Time saved | Packed 35 | Time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Spot extraction | 1.890 → 1.535 | 18.8% | 3.199 → 2.794 | 12.7% |
+| Barcode writing | 0.694 → 0.605 | 12.8% | 1.264 → 1.216 | 3.8% |
+| Extraction and writing | 2.584 → 2.140 | 17.2% | 4.464 → 4.010 | 10.2% |
+| Complete Decode | 13.714 → 13.257 | 3.3% | 16.884 → 16.448 | 2.6% |
+
+The largest saving came after grouping pixels into spots. The remaining
+work to assemble the spot table fell by about 0.25 s per field in both
+formats. Complete Decode took less time in all eight pairs. File sizes
+were unchanged. All retained values, indices and dtypes matched over
+21,804,360 calls per repetition, including reconstructed coordinates
+and all 22 traces in packed mode. The blank and coding histograms
+and the same 877,400 passing calls matched at the saved pooled cutoff.
 
 ### Other decoding options
 

@@ -450,6 +450,11 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                                  or height % decoding.DOT_PRODUCT_ROW_BLOCK):
             raise ValueError('decode_row_strip_height must be auto, zero or a positive '
                              f'multiple of {decoding.DOT_PRODUCT_ROW_BLOCK}')
+        singlePass = self.parameters.setdefault('single_pass_warp', False)
+        if type(singlePass) is not bool:
+            raise ValueError('single_pass_warp must be true or false')
+        if singlePass and height == 0:
+            raise ValueError('single_pass_warp requires row-strip decoding')
         readThreads = self.parameters.setdefault('decode_read_threads', 4)
         if type(readThreads) is not int or readThreads < 0:
             raise ValueError('decode_read_threads must be a nonnegative integer')
@@ -706,6 +711,9 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             if (cpuDot and p['dot_product_backend'] != 'torch'
                     and stripdecode.supports_preprocess(preprocessTask, chromaticCorrector)):
                 return 256
+            if p['single_pass_warp']:
+                raise ValueError('single_pass_warp requires a compatible CPU row-strip '
+                                 'recipe and the native strip extension')
             return 0
         if not cpuDot:
             raise ValueError('Row-strip decoding requires PyTorch CPU dot-product decoding without tiling')
@@ -810,7 +818,9 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                 # An unsupported camera dtype or transform may first become
                 # apparent while building the plans, before any result is
                 # emitted. Never consume a partially advanced reader again.
-                if self.parameters['decode_row_strip_height'] != 'auto':
+                # A change in the number of interpolations changes barcode calls.
+                if (self.parameters['decode_row_strip_height'] != 'auto'
+                        or self.parameters['single_pass_warp']):
                     raise
                 stripHeight = 0
                 outputImages = self._process_independent_z_slice(*args, None, 0)
@@ -844,6 +854,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                   % (len(decodeZIndexes), perZThreads, tilingThreads),
                   flush=True)
             self._pendingBarcodes = []
+            self._pendingWriteOptions = None
             try:
                 with ThreadPoolExecutor(
                         max_workers=min(perZThreads,
@@ -855,7 +866,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             if pending:
                 self.get_barcode_database().write_barcodes(
                     pandas.concat(pending, ignore_index=True),
-                    fov=fragmentIndex)
+                    fov=fragmentIndex, **self._pendingWriteOptions)
         else:
             for zIndex in decodeZIndexes:
                 decode_one_plane(zIndex)
@@ -867,14 +878,45 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             bcDB.empty_database(fragmentIndex)
             bcDB.write_barcodes(bc, fov=fragmentIndex)
 
-    def _emit_barcodes(self, df, fov: int) -> None:
+    def _new_compact_output(self):
+        # A resumed file may use an older layout or require full summaries.
+        return (self.parameters.get('barcode_write_backend') in ('compact', 'packed')
+                and not self.parameters.get('resumable_z_decoding', False))
+
+    def _filter_summary(self):
+        return (self._new_compact_output()
+                and self.parameters.get('barcode_summary', 'filter') == 'filter')
+
+    def _deferred_xy(self, aligner, fov):
+        if not self._new_compact_output():
+            return None
+        from merlin.analysis.globalalign import SimpleGlobalAlignment
+        # Only this implementation copies z and uses a diagonal float32
+        # pixel-to-stage matrix. Custom aligners still supply actual values.
+        if (type(aligner) is not SimpleGlobalAlignment
+                or 'fov_coordinate_array_to_global' in vars(aligner)):
+            return None
+        m = aligner.fov_to_global_transform(fov)
+        if (m.shape != (3, 3) or m.dtype != np.float32 or not np.isfinite(m).all()
+                or m[0, 1] != 0 or m[1, 0] != 0 or m[0, 0] != m[1, 1]
+                or m[0, 0] <= 0):
+            return None
+        return (m[0, 0], m[0, 2], m[1, 2])
+
+    def _emit_barcodes(self, df, fov: int, deferred_xy=None) -> None:
         """Hand a plane's barcodes on: buffered while a thread pool is live,
         written straight through otherwise."""
+        options = {} if deferred_xy is None else {'deferred_xy': deferred_xy}
         if self._pendingBarcodes is not None:
             with self._sliceWriteLock:
+                if len(df):
+                    previous = getattr(self, '_pendingWriteOptions', None)
+                    if previous is not None and previous != options:
+                        raise ValueError('Inconsistent global transform within one FOV')
+                    self._pendingWriteOptions = options
                 self._pendingBarcodes.append(df)
             return
-        self.get_barcode_database().write_barcodes(df, fov=fov)
+        self.get_barcode_database().write_barcodes(df, fov=fov, **options)
 
     def _thread_allocation(self):
         """How the two nested pools and the neighbour search share the cores.
@@ -1049,6 +1091,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
         if self.parameters['tiling_factor'] is not None and self.parameters['tiling_factor'] > 1:
             accumulatePixelTraces = False
             tileResults = []
+            globalTask = self.dataSet.load_analysis_task(self.parameters['global_align_task'])
+            deferredXY = self._deferred_xy(globalTask, fov)
             
             def process_tile(tDi, tPm, tNpt, tD, sliceInfo, validBBox):
                 # We need to extract barcodes from the tile
@@ -1062,7 +1106,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                     outputLabels=outputLabels,
                     extractIntensityTraces=self.parameters[
                         'extract_intensity_traces'],
-                    extractionBackend=self.parameters['spot_extraction_backend'])
+                    extractionBackend=self.parameters['spot_extraction_backend'],
+                    filterSummary=self._filter_summary(), deferGlobalXY=deferredXY is not None)
 
                 labels = None
                 if outputLabels:
@@ -1110,6 +1155,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             (di, pm, npt, d), preprocessingSeconds = stripdecode.decode_plane(
                 preprocessTask, fov, zIndex, chromaticCorrector, crop, stripHeight,
                 decode_band, raw_reader=rawReader,
+                single_pass_warp=self.parameters['single_pass_warp'],
                 direct_traces=accumulatePixelTraces and backend == 'sparse')
             decoder.last_decode_timings = decodeTimings
             # The stages are interleaved. Keep the existing timing buckets
@@ -1197,10 +1243,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                         df['x'].to_numpy(), df['y'].to_numpy(), di.shape,
                         self.cropWidth)]
 
-                # Apply global alignment
-                globalTask = self.dataSet.load_analysis_task(self.parameters['global_align_task'])
-                # Calculate global coordinates
-                if len(df) > 0:
+                # Deferred transforms operate on final full-frame coordinates.
+                if len(df) > 0 and deferredXY is None:
                      centroids = np.zeros([len(df), 3], dtype=np.float32)
                      centroids[:, 0] = df['z'].values
                      centroids[:, 1] = df['x'].values # col
@@ -1214,7 +1258,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             else:
                 df = pandas.DataFrame()
 
-            self._emit_barcodes(df, fov)
+            self._emit_barcodes(df, fov, deferredXY)
             
             barcodeOutputs = df
 
@@ -1278,6 +1322,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
 
         globalTask = self.dataSet.load_analysis_task(
             self.parameters['global_align_task'])
+        deferredXY = self._deferred_xy(globalTask, fov)
         minimumArea = self.parameters['minimum_area']
         outputLabels = self.parameters['write_unique_id_images']
         
@@ -1299,7 +1344,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             effCropWidth, zIndex, globalTask, minimumArea, outputLabels,
             extractIntensityTraces=self.parameters['extract_intensity_traces'],
             crop_offset=cropOffset,
-            extractionBackend=self.parameters['spot_extraction_backend'])
+            extractionBackend=self.parameters['spot_extraction_backend'],
+            filterSummary=self._filter_summary(), deferGlobalXY=deferredXY is not None)
         
         if outputLabels:
             df, uid = barcodeOutput
@@ -1310,7 +1356,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             df = self._apply_edge_margin(df, fov)
             barcodeOutput = (df, uid) if outputLabels else df
 
-        self._emit_barcodes(df, fov)
+        self._emit_barcodes(df, fov, deferredXY)
 
         return barcodeOutput
         

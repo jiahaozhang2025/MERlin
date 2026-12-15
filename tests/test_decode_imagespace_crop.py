@@ -619,12 +619,38 @@ class DecodeDefaultTests(unittest.TestCase):
             task = ds.load_analysis_task('NewDecode')
             expected = dict(dot_product_backend='sparse', decode_chunk_size=2048,
                             decode_row_strip_height='auto', decode_read_threads=4,
+                            single_pass_warp=False,
                             spot_extraction_backend='grouped', barcode_write_backend='batched')
             for key, value in expected.items():
                 self.assertEqual(task.parameters[key], value, key)
             with patch.object(decoding, 'TORCH_AVAILABLE', True), \
                     patch.object(stripdecode, 'supports_preprocess', return_value=True):
                 self.assertEqual(task._strip_height(None, None), 256)
+
+    def test_single_pass_warp_requires_explicit_boolean_and_strips(self):
+        for value in (1, 0, 'false', 'true', None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'single_pass_warp'):
+                light_decode('A', True, single_pass_warp=value)
+        with self.assertRaisesRegex(ValueError, 'single_pass_warp'):
+            light_decode('A', True, single_pass_warp=True, decode_row_strip_height=0)
+        task = light_decode('A', True, single_pass_warp=True)
+        with patch.object(stripdecode, 'supports_preprocess', return_value=False):
+            with self.assertRaisesRegex(ValueError, 'single_pass_warp'):
+                task._strip_height(None, None)
+
+    def test_single_pass_warp_never_retries_with_two_interpolations(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            ds = make_dataset(root)
+            full_decode(ds, 'Single', 'A', True, single_pass_warp=True, decode_read_threads=0)
+            task = ds.load_analysis_task('Single')
+            self.assertIs(task.parameters['single_pass_warp'], True)
+            with patch.object(task, '_strip_height', return_value=256), \
+                    patch.object(stripdecode, 'decode_plane',
+                                 side_effect=stripdecode.UnsupportedStripInput('frame')) as attempt:
+                with self.assertRaisesRegex(stripdecode.UnsupportedStripInput, 'frame'):
+                    task.run(0)
+                attempt.assert_called_once()
+                self.assertIs(attempt.call_args.kwargs['single_pass_warp'], True)
 
     def test_automatic_selection_keeps_specialized_paths(self):
         with patch.object(decoding, 'TORCH_AVAILABLE', True), \

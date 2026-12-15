@@ -51,6 +51,56 @@ class GroupedSpotTests(unittest.TestCase):
             self.assertEqual(expected[col].values.tobytes(), actual[col].values.tobytes())
         return actual
 
+    def test_filter_summary_matches_retained_values_and_labels(self):
+        for image in (self.image, np.full_like(self.image, -1)):
+            for bits in (0, 3, 4, 22):
+                traces = self.rng.random((bits, *image.shape), dtype='f4') if bits else None
+                args = (image, self.rng.random(image.shape, dtype='f4'), traces,
+                        self.rng.random(image.shape, dtype='f4'), 5, 2, 3, Aligner(), 2)
+                extract = self.decoder.extract_barcodes_with_index
+                for labels in (False, True):
+                    options = dict(outputLabels=labels, extractIntensityTraces=bool(bits),
+                                   crop_offset=(6, 17))
+                    full = extract(*args, **options)
+                    df = full[0] if labels else full
+                    expected = df.drop(columns=['max_intensity', 'mean_distance'])
+                    for backend in ('numpy', 'grouped'):
+                        result = extract(*args, **options, extractionBackend=backend,
+                                         filterSummary=True)
+                        if labels:
+                            result, label_image = result
+                            np.testing.assert_array_equal(label_image, full[1])
+                        assert_frame_equal(result, expected, check_exact=True)
+                        for col in expected:
+                            self.assertEqual(result[col].values.tobytes(),
+                                             expected[col].values.tobytes())
+
+    @unittest.skipUnless(hasattr(decoding._spot_groups, 'aggregate_decoded_filter'),
+                         'requires native filter summaries')
+    def test_filter_native_output_and_older_build(self):
+        image = self.image
+        mag = self.rng.random(image.shape, dtype='f4')
+        distances = self.rng.random(image.shape, dtype='f4')
+        traces = self.rng.random((7, *image.shape), dtype='f4')
+        for labels in (None, decoding.measure.label(image + 1)):
+            args = labels, image, mag, distances, traces, 2
+            full = decoding._grouped_spot_statistics(*args)[2]
+            lean = decoding._grouped_spot_statistics(*args, filter_only=True)[2]
+            self.assertEqual(lean.shape[0], 9)
+            self.assertEqual(lean.tobytes(), full[[0, 3, *range(4, 11)]].tobytes())
+
+        class OldBuild:
+            aggregate = staticmethod(decoding._spot_groups.aggregate)
+            aggregate_decoded = staticmethod(decoding._spot_groups.aggregate_decoded)
+
+        args = image, mag, traces, distances, 0, 2, 3
+        extract = self.decoder.extract_barcodes_with_index
+        options = dict(filterSummary=True, extractIntensityTraces=True,
+                       extractionBackend='grouped')
+        expected = extract(*args, **options)
+        with patch.object(decoding, '_spot_groups', OldBuild):
+            assert_frame_equal(extract(*args, **options), expected, check_exact=True)
+
     def test_fallback_without_extension_or_contiguous_arrays(self):
         with patch.object(decoding, '_spot_groups', None):
             self.compare(self.image, 4, native=False)

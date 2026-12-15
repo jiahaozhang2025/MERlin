@@ -175,7 +175,10 @@ class BarcodeDB:
         return self.get_barcodes(columnList=['area'])['area']
 
     def get_barcode_distances(self) -> pandas.Series:
-        """Get distances for all barcodes in this database
+        """Get mean distances, which require full barcode summaries.
+
+        Filter summaries only store min_distance. Read that column explicitly
+        when the distance used for filtering is wanted.
 
         Returns:
             series containing distances for all barcodes
@@ -306,6 +309,18 @@ class PyTablesBarcodeDB(BarcodeDB):
             return self._dataSet._analysis_result_save_path(
                 'barcode_data', self._analysisTask, fov, 'barcodes', '.h5')
 
+    def _coordinate_transform(self, fov):
+        """Propose the simple stage transform. The writer verifies each axis."""
+        try:
+            x, y = self._dataSet.get_fov_offset(fov)
+            scale = self._dataSet.get_microns_per_pixel()
+            transform = np.asarray([scale, x, y], dtype=np.float32)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError,
+                NotImplementedError):
+            return None
+        if transform.shape == (3,) and np.all(np.isfinite(transform)):
+            return transform
+
     def empty_database(self, fov: int=None) -> None:
         if fov is None:
             for f in self._dataSet.get_fovs():
@@ -351,8 +366,18 @@ class PyTablesBarcodeDB(BarcodeDB):
             if columnList:
                 barcodes = pandas.DataFrame(columns=columnList)
             else:
-                barcodes = pandas.DataFrame(
-                    columns=self._get_bc_column_types().keys())
+                columns = self._get_bc_column_types()
+                params = getattr(self._analysisTask, 'parameters', None) or {}
+                if params.get('barcode_write_backend') in ('compact', 'packed'):
+                    # unique_id is supplied by Decode rather than cast by the
+                    # database, but it is also part of an empty Decode result.
+                    columns = {'unique_id': np.int32, **columns}
+                    if params.get('barcode_summary', 'filter') == 'filter':
+                        for name in compactbarcodes.EXTRA_SUMMARIES:
+                            columns.pop(name, None)
+                    if not params.get('extract_intensity_traces', False):
+                        columns = [c for c in columns if not c.startswith('intensity_')]
+                barcodes = pandas.DataFrame(columns=columns)
 
         return barcodes
 
@@ -492,11 +517,14 @@ class PyTablesBarcodeDB(BarcodeDB):
         return allBarcodes[allBarcodes['area'] == area]['mean_intensity']
 
     def write_barcodes(self, barcodeInformation: pandas.DataFrame,
-                       fov: int=None, *, batch_with_index: bool=False) -> None:
+                       fov: int=None, *, batch_with_index: bool=False,
+                       deferred_xy=None) -> None:
         if len(barcodeInformation) <= 0:
             return
 
         if fov is None:
+            if deferred_xy is not None:
+                raise ValueError('Deferred coordinates require a single FOV')
             for f in barcodeInformation.fov.unique():
                 self.write_barcodes(
                         barcodeInformation.loc[barcodeInformation['fov'] == f],
@@ -510,12 +538,12 @@ class PyTablesBarcodeDB(BarcodeDB):
         # Compression settings only affect newly created tables.
         parameters = getattr(self._analysisTask, 'parameters', None) or {}
         backend = parameters.get('barcode_write_backend', 'pandas')
-        if backend not in ('pandas', 'batched', 'compact'):
-            raise ValueError('barcode_write_backend must be pandas, batched or compact')
+        if backend not in ('pandas', 'batched', 'compact', 'packed'):
+            raise ValueError('barcode_write_backend must be pandas, batched, compact or packed')
         # A task can opt into packing batches while retaining its usual
         # pandas search index. An explicit writer choice always wins.
         batch_with_index = batch_with_index and 'barcode_write_backend' not in parameters
-        use_batches = batch_with_index or backend in ('batched', 'compact')
+        use_batches = batch_with_index or backend != 'pandas'
         source = self._threshold_source(fov)
         if source is not None:
             previous = thresholdcache.stamp(source)
@@ -528,19 +556,19 @@ class PyTablesBarcodeDB(BarcodeDB):
             # Resume the physical layout already on disk, even if a saved
             # task was reloaded with different writer defaults.
             compact = (compactbarcodes.ROOT in pandasHDF or
-                       (backend == 'compact' and 'barcodes' not in pandasHDF))
+                       (backend in ('compact', 'packed') and 'barcodes' not in pandasHDF))
+            if deferred_xy is not None and not compact:
+                raise ValueError('Deferred coordinates require compact storage')
             tablesType = self._get_bc_column_types()
-            # Fill only columns the writer genuinely forgot. An absent
-            # intensity_* block means the decode ran with
-            # extract_intensity_traces false, and materialising it as NaN costs
-            # 84 bytes on every row, more than half of the row. Let the schema
-            # follow the data instead. _get_bc_column_types stays
-            # unchanged because it also names the columns for the zero-row
-            # fallback, which must keep its full shape.
+            # Downstream tasks may write the selected rows in pandas format.
+            # Preserve the reduced schema instead of restoring NaN placeholders.
+            reduced = compactbarcodes.EXTRA_SUMMARIES.isdisjoint(barcodeInformation)
             missingColumns = [
                 column for column in tablesType
                 if column not in barcodeInformation.columns
                 and not column.startswith('intensity_')
+                and not (reduced and column in compactbarcodes.EXTRA_SUMMARIES)
+                and not (deferred_xy is not None and column in ('global_x', 'global_y'))
             ]
             if missingColumns or not use_batches:
                 barcodeInformation = barcodeInformation.copy()
@@ -555,8 +583,13 @@ class PyTablesBarcodeDB(BarcodeDB):
                 if not _numeric_barcodes(barcodeInformation, presentType):
                     raise ValueError('Compact barcodes require numeric columns '
                                      'and an int64 index')
+                transform = (self._coordinate_transform(fov) if deferred_xy is None
+                             else np.asarray(deferred_xy, dtype=np.float32))
                 total = compactbarcodes.append(
-                    pandasHDF, barcodeInformation, presentType, complib, level)
+                    pandasHDF, barcodeInformation, presentType, complib, level,
+                    packed=backend == 'packed',
+                    summary=parameters.get('barcode_summary', 'filter'),
+                    transform=transform, deferred=deferred_xy is not None)
             elif use_batches and _numeric_barcodes(barcodeInformation, presentType):
                 _append_batched(pandasHDF, barcodeInformation, presentType)
                 if batch_with_index:

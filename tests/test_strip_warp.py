@@ -75,6 +75,57 @@ class StripWarpTest(unittest.TestCase):
         return (stripdecode._channel_plan(*args, stream=True),
                 stripdecode._channel_plan(*args, stream=False))
 
+    @unittest.skipUnless(hasattr(stripdecode._strip_warp, 'affine_strip'), 'requires affine strips')
+    def test_single_pass_matches_composed_warp_and_preserves_default(self):
+        rng = np.random.default_rng(743)
+        affine = transform.SimilarityTransform(scale=.999, rotation=.003, translation=(.8, -.4))
+        correction = aberration.RigidChromaticCorrector({'ref': {'green': affine}}, referenceColor='ref')
+        for width, shift in ((31, (.5, -.25)), (96, (1.25, -.7)), (161, (-.12, .33))):
+            image = rng.integers(50, 65536, (67, width), dtype=np.uint16)[:, ::-1]
+            mapping = transform.SimilarityTransform(translation=shift)
+            args = (image, 'green', correction, mapping)
+            default = stripdecode._channel_plan(*args, stream=True)
+            disabled = stripdecode._channel_plan(*args, stream=True, single_pass_warp=False)
+            enabled = stripdecode._channel_plan(*args, stream=True, single_pass_warp=True)
+            composed = transform.AffineTransform(matrix=affine.params @ mapping.params)
+            expected = transform.warp(image, composed, preserve_range=True).astype('f4')
+            actual = np.empty_like(expected)
+            for start, stop in [(0, 32), (32, 64), (64, 67)]:
+                enabled.read(start, stop, out=actual[start:stop])
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+            original = default.read(0, 67)
+            self.assertEqual(original.tobytes(), disabled.read(0, 67).tobytes())
+            self.assertNotEqual(original.tobytes(), actual.tobytes())
+            ref = stripdecode._channel_plan(image, 'ref', correction, mapping,
+                                           stream=True, single_pass_warp=True)
+            self.assertEqual(ref.read(0, 67).tobytes(),
+                             stripdecode._Translation(image, mapping).read(0, 67).tobytes())
+
+    @unittest.skipUnless(hasattr(stripdecode._strip_warp, 'affine_strip'), 'requires affine strips')
+    def test_single_pass_clipping_uses_full_image_and_checks_bounds(self):
+        source = np.full((35, 64), 100, dtype=np.uint16)
+        for shift in ((.25, .25), (.25, 1.25), (99., 0.)):
+            mapping = transform.SimilarityTransform(translation=shift)
+            plan = stripdecode._SinglePassRows(source, np.eye(3), mapping)
+            expected = transform.warp(source, mapping, preserve_range=True).astype('f4')
+            self.assertEqual(plan.read(0, 9).tobytes(), expected[:9].tobytes())
+        for start, end, size in ((-1, 8, 9), (0, 36, 36), (7, 7, 0), (0, 7, 6)):
+            with self.assertRaises(ValueError):
+                plan.read(start, end, out=np.zeros((size, 64), dtype='f4'))
+
+    def test_single_pass_refuses_unsupported_corrected_inputs(self):
+        from unittest.mock import patch
+        mapping = transform.SimilarityTransform()
+        image = np.ones((8, 8), dtype='u2')
+        with patch.object(stripdecode, '_strip_warp', object()):
+            with self.assertRaisesRegex(stripdecode.UnsupportedStripInput, 'Rebuild'):
+                stripdecode._SinglePassRows(image, np.eye(3), mapping)
+        if hasattr(stripdecode._strip_warp, 'affine_strip'):
+            with self.assertRaisesRegex(stripdecode.UnsupportedStripInput, 'uint16'):
+                stripdecode._SinglePassRows(image.astype('f4'), np.eye(3), mapping)
+            with self.assertRaisesRegex(stripdecode.UnsupportedStripInput, 'translation'):
+                stripdecode._SinglePassRows(image, np.eye(3), transform.SimilarityTransform(rotation=.1))
+
     def test_streamed_affine_preserves_both_interpolations(self):
         rng = np.random.default_rng(155)
         source = rng.integers(80, 65536, (67, 131), dtype=np.uint16)[::-1, ::-1]
@@ -313,6 +364,44 @@ class StripWarpTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 native.filter_band(weights, image, *image.shape, low, dst, 0, 0, *out.shape)
         np.testing.assert_array_equal(out, 0)
+
+    def test_filter_overlap_reads_each_translated_row_once(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        rng = np.random.default_rng(91)
+        pixels = rng.integers(0, 65536, (81, 113), dtype=np.uint16)
+        mapping = transform.SimilarityTransform(translation=(0.25, -2.8))
+        affine = transform.SimilarityTransform(scale=0.999, translation=(0.6, 0.2))
+        for low, crop in [(1, None), (0, (2, 79, 1, 112)), (1, (11, 63, 13, 97))]:
+            with self.subTest(low=low, crop=crop):
+                task = SimpleNamespace(_highPassSigma=3, _lowPassSigma=low,
+                                       _highPassClip=True, _clipStage='lowpass')
+                streamed, full = self._plans(pixels, affine, (-1.1, 0.2))
+                shifted = stripdecode._Translation(pixels[:, ::-1], mapping)
+                identity = stripdecode._Translation(pixels, transform.SimilarityTransform())
+                plans = [streamed, shifted, identity]
+                top, bottom, left, right = crop or (0, 81, 0, 113)
+                expected = np.stack([stripdecode._filter_strip(task, p.read(0, 81))
+                                     for p in (full, shifted, identity)])[:, top:bottom, left:right]
+                reads = [[] for _ in plans]
+                for plan, calls in zip(plans, reads):
+                    original = plan.read
+
+                    def record(a, b, read=original, rows=calls, **kw):
+                        rows.extend(range(a, b))
+                        return read(a, b, **kw)
+
+                    plan.read = record
+                # Width 113 forces the in-place OpenCV high-pass path.
+                # The 81st row of the uncropped image is already in the halo.
+                with patch.object(stripdecode, '_load_plans', return_value=plans):
+                    result, _ = stripdecode.decode_plane(
+                        task, 0, 0, None, crop, 20, lambda band, rows: (band,))
+                np.testing.assert_array_equal(result[0].view('u4'), expected.view('u4'))
+                radius = 6 + 2 * low
+                needed = range(max(0, top - radius), min(81, bottom + radius))
+                for calls in reads:
+                    self.assertEqual(calls, list(needed))
 
     def test_reusable_bands_are_copied_before_next_strip(self):
         from types import SimpleNamespace

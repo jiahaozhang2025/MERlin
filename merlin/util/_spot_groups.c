@@ -11,9 +11,11 @@
 static void summarize(const int32_t *pixels, const int32_t *decoded,
                       const float *magnitude, const float *distance,
                       const float *traces, int width, size_t plane, size_t bits,
-                      size_t groups, int32_t *ids, double *xy, float *values) {
+                      size_t groups, int32_t *ids, double *xy, float *values,
+                      int filter_only) {
     const int32_t *areas = ids + groups;
     const int32_t *p = pixels;
+    const size_t fields = filter_only ? 2 : 4;
     for (size_t g = 0; g < groups; g++) {
         double sx = 0, sy = 0, sm = 0, sd = 0;
         float high = -INFINITY, low = INFINITY;
@@ -25,16 +27,20 @@ static void summarize(const int32_t *pixels, const int32_t *decoded,
             sy += i / width;
             float m = magnitude[i], d = distance[i];
             sm += m;
-            sd += d;
-            if (m >= high || isnan(m)) high = m;
+            if (!filter_only) {
+                sd += d;
+                if (m >= high || isnan(m)) high = m;
+            }
             if (d <= low || isnan(d)) low = d;
         }
         xy[g] = sx / count;
         xy[groups + g] = sy / count;
         values[g] = (float)(sm / count);
-        values[groups + g] = high;
-        values[2 * groups + g] = (float)(sd / count);
-        values[3 * groups + g] = low;
+        if (!filter_only) {
+            values[groups + g] = high;
+            values[2 * groups + g] = (float)(sd / count);
+        }
+        values[(fields - 1) * groups + g] = low;
     }
 
     /* Amortize the indirect reads and short-loop overhead over four bits.
@@ -42,7 +48,7 @@ static void summarize(const int32_t *pixels, const int32_t *decoded,
     size_t b = 0;
     for (; b + 4 <= bits; b += 4) {
         const float *src = traces + b * plane;
-        float *out = values + (4 + b) * groups;
+        float *out = values + (fields + b) * groups;
         p = pixels;
         for (size_t g = 0; g < groups; g++) {
             double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -66,7 +72,7 @@ static void summarize(const int32_t *pixels, const int32_t *decoded,
             double sum = 0;
             for (int j = 0; j < areas[g]; j++)
                 sum += traces[plane * b + *p++];
-            values[(4 + b) * groups + g] = (float)(sum / areas[g]);
+            values[(fields + b) * groups + g] = (float)(sum / areas[g]);
         }
     }
 }
@@ -200,7 +206,7 @@ static int group_pixels(const int64_t *labels, const int32_t *decoded,
     return groups;
 }
 
-static PyObject *reduce_spots(PyObject *args, int from_decoded) {
+static PyObject *reduce_spots(PyObject *args, int from_decoded, int filter_only) {
     PyObject *obj[5], *result = NULL, *ids = NULL, *xy = NULL, *values = NULL;
     Py_buffer v[5] = {{0}};
     int32_t *cursor = NULL, *pixels = NULL, *pairs = NULL;
@@ -255,7 +261,7 @@ static PyObject *reduce_spots(PyObject *args, int from_decoded) {
     Py_ssize_t m = groups;
     ids = PyByteArray_FromStringAndSize(NULL, 3 * m * 4);
     xy = PyByteArray_FromStringAndSize(NULL, 2 * m * 8);
-    values = PyByteArray_FromStringAndSize(NULL, (4 + bits) * m * 4);
+    values = PyByteArray_FromStringAndSize(NULL, ((filter_only ? 2 : 4) + bits) * m * 4);
     if (!ids || !xy || !values) goto done;
     if (groups) {
         int32_t *keys = (int32_t *)PyByteArray_AS_STRING(ids);
@@ -264,7 +270,7 @@ static PyObject *reduce_spots(PyObject *args, int from_decoded) {
         memcpy(keys, pairs, 2 * m * sizeof(int32_t));
         Py_BEGIN_ALLOW_THREADS
         summarize(pixels, v[1].buf, v[2].buf, v[3].buf, v[4].buf, (int)v[1].shape[1],
-                  n, bits, m, keys, coords, stats);
+                  n, bits, m, keys, coords, stats, filter_only);
         Py_END_ALLOW_THREADS
     }
     result = PyTuple_Pack(3, ids, xy, values);
@@ -281,14 +287,24 @@ done:
 }
 
 static PyObject *aggregate(PyObject *self, PyObject *args) {
-    return reduce_spots(args, 0);
+    return reduce_spots(args, 0, 0);
 }
 
 static PyObject *aggregate_decoded(PyObject *self, PyObject *args) {
-    return reduce_spots(args, 1);
+    return reduce_spots(args, 1, 0);
+}
+
+static PyObject *aggregate_filter(PyObject *self, PyObject *args) {
+    return reduce_spots(args, 0, 1);
+}
+
+static PyObject *aggregate_decoded_filter(PyObject *self, PyObject *args) {
+    return reduce_spots(args, 1, 1);
 }
 
 static PyMethodDef methods[] = {
+    {"aggregate_decoded_filter", aggregate_decoded_filter, METH_VARARGS, "Label and reduce filter summaries."},
+    {"aggregate_filter", aggregate_filter, METH_VARARGS, "Reduce labeled filter summaries."},
     {"aggregate_decoded", aggregate_decoded, METH_VARARGS, "Label and reduce a decoded plane."},
     {"aggregate", aggregate, METH_VARARGS, "Group labeled pixels and reduce spot statistics."},
     {NULL, NULL, 0, NULL}

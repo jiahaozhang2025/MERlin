@@ -179,7 +179,20 @@ static double sample(const uint16_t *input, int width, int height, int x, int y)
 static WIDE void row_range(const double *row, int width, double *low, double *high) {
     __m512d lo = _mm512_set1_pd(*low);
     __m512d hi = _mm512_set1_pd(*high);
+    /* Four independent extrema let the next vectors start without
+       waiting for the previous min/max pair to finish. */
+    __m512d lows[4] = {lo, lo, lo, lo}, highs[4] = {hi, hi, hi, hi};
     int x = 0;
+    for (; x <= width - 32; x += 32) {
+        #pragma GCC unroll 4
+        for (int k = 0; k < 4; k++) {
+            __m512d values = _mm512_loadu_pd(row + x + 8 * k);
+            lows[k] = _mm512_min_pd(lows[k], values);
+            highs[k] = _mm512_max_pd(highs[k], values);
+        }
+    }
+    lo = _mm512_min_pd(_mm512_min_pd(lows[0], lows[1]), _mm512_min_pd(lows[2], lows[3]));
+    hi = _mm512_max_pd(_mm512_max_pd(highs[0], highs[1]), _mm512_max_pd(highs[2], highs[3]));
     for (; x <= width - 8; x += 8) {
         __m512d values = _mm512_loadu_pd(row + x);
         lo = _mm512_min_pd(lo, values);
@@ -196,39 +209,72 @@ static WIDE void row_range(const double *row, int width, double *low, double *hi
 
 #define BLOCK 32
 
+/* Composing the two maps gives each round a different source origin.
+   Avoid a full block map per round. Both x-i and y are affine in i, so
+   their endpoints bound the whole block. Use the scalar sampler near
+   integer boundaries to allow for rounding of the coordinate arithmetic. */
+KERNEL void direct_origin(const double *xs, const double *ys, const double *m,
+                          double ox, double oy, int width, int height, int *x0, int *y0) {
+    const int end = BLOCK - 1;
+    const double x = xs[0] + ox + m[2], y = ys[0] + oy + m[5];
+    *x0 = *y0 = -1;
+    if (!(x >= 0 && x < width - BLOCK && y >= 0 && y < height - 1)) return;
+    const int left = (int)x, top = (int)y;
+    const double a = x - left, b = xs[end] + ox + m[2] - (left + end);
+    const double c = y - top, d = ys[end] + oy + m[5] - top;
+    const double eps = 1e-6;  /* coordinates bounded to 1e8 by the caller */
+    if (a > eps && a < 1 - eps && b > eps && b < 1 - eps &&
+        c > eps && c < 1 - eps && d > eps && d < 1 - eps) {
+        *x0 = left;
+        *y0 = top;
+    }
+}
+
 KERNEL void warp_affine_u16(const uint16_t *input, int height, int width,
                      const double *matrix, const double *column_x,
                      const double *column_y, const int32_t *blocks,
-                     double *output, double range[2], int wide, int first, int stop) {
+                     double *output, float *direct, double range[2], int wide, int first, int stop) {
     /* Track extrema while each row is still in cache. Bilinear samples of
        uint16 inputs are finite and nonnegative. Parallel accumulators avoid
        a single dependency chain, without changing interpolation arithmetic. */
     double lows[4] = {65536, 65536, 65536, 65536};
     double highs[4] = {0, 0, 0, 0};
-    blocks += (size_t)first * (width / BLOCK) * 2;
+    if (!direct) blocks += (size_t)first * (width / BLOCK) * 2;
     for (int row = first; row < stop; row++) {
         const double offset_x = matrix[1] * row;
         const double offset_y = matrix[4] * row;
-        double *result = output + (size_t)(row - first) * width;
+        const size_t offset = (size_t)(row - first) * width;
+        double *result = direct ? NULL : output + offset;
         for (int col = 0; col < width; ) {
             /* A block has a single pair of input rows and unit column stride.
                Recreate the fractions in double precision, in the same order
                as the scalar path. Avoid an image-sized map of doubles. */
             if (col % BLOCK == 0 && width - col >= BLOCK) {
-                const int x0 = blocks[0], y0 = blocks[1];
-                blocks += 2;
+                int x0, y0;
+                if (direct) {
+                    direct_origin(column_x + col, column_y + col, matrix,
+                                  offset_x, offset_y, width, height, &x0, &y0);
+                } else {
+                    x0 = blocks[0];
+                    y0 = blocks[1];
+                    blocks += 2;
+                }
                 if (x0 >= 0 && x0 < width - BLOCK && y0 >= 0 && y0 < height - 1) {
                     const uint16_t *p = input + (size_t)y0 * width + x0;
                     const uint16_t *q = p + width;
                     const double *xs = column_x + col;
                     const double *ys = column_y + col;
-                    double *dest = result + col;
-                    for (unsigned i = 0; i < BLOCK; i++) {
+                    /* Widen col + i before addition. A potentially wrapping
+                       32-bit index prevents GCC from vectorizing the stores
+                       on the default two-pass path. */
+                    for (size_t i = 0; i < BLOCK; i++) {
                         const double dx = xs[i] + offset_x + matrix[2] - (x0 + (int)i);
                         const double dy = ys[i] + offset_y + matrix[5] - y0;
                         const double upper = (1.0 - dx) * p[i] + dx * p[i + 1];
                         const double lower = (1.0 - dx) * q[i] + dx * q[i + 1];
-                        dest[i] = (1.0 - dy) * upper + dy * lower;
+                        const double value = (1.0 - dy) * upper + dy * lower;
+                        if (direct) direct[offset + col + i] = (float)value;
+                        else result[col + i] = value;
                     }
                     col += BLOCK;
                     continue;
@@ -236,6 +282,10 @@ KERNEL void warp_affine_u16(const uint16_t *input, int height, int width,
             }
             const double x = column_x[col] + offset_x + matrix[2];
             const double y = column_y[col] + offset_y + matrix[5];
+            if (direct && !(x > -1 && x < width && y > -1 && y < height)) {
+                direct[offset + col++] = 0.0f;
+                continue;
+            }
             const int int_x = (int)x;
             const int int_y = (int)y;
             const int left = int_x - (int_x > x);
@@ -260,8 +310,12 @@ KERNEL void warp_affine_u16(const uint16_t *input, int height, int width,
             }
             const double upper = (1.0 - dx) * a + dx * b;
             const double lower = (1.0 - dx) * c + dx * d;
-            result[col++] = (1.0 - dy) * upper + dy * lower;
+            const double value = (1.0 - dy) * upper + dy * lower;
+            if (direct) direct[offset + col] = (float)value;
+            else result[col] = value;
+            col++;
         }
+        if (direct) continue;
 #ifdef HAVE_WIDE_KERNELS
         if (wide) {
             row_range(result, width, lows, highs);
@@ -281,6 +335,7 @@ KERNEL void warp_affine_u16(const uint16_t *input, int height, int width,
             highs[0] = result[i] > highs[0] ? result[i] : highs[0];
         }
     }
+    if (direct) return;
     for (int j = 1; j < 4; j++) {
         if (lows[j] < lows[0]) lows[0] = lows[j];
         if (highs[j] > highs[0]) highs[0] = highs[j];
@@ -354,7 +409,7 @@ KERNEL PyObject *affine(PyObject *args, int wide) {
     Py_BEGIN_ALLOW_THREADS
     warp_affine_u16(views[0].buf, height, width, views[1].buf,
                     views[2].buf, views[3].buf, views[4].buf, views[5].buf,
-                    range, wide, 0, height);
+                    NULL, range, wide, 0, height);
     Py_END_ALLOW_THREADS
     release_buffers(views, 6);
     return Py_BuildValue("(dd)", range[0], range[1]);
@@ -362,6 +417,36 @@ KERNEL PyObject *affine(PyObject *args, int wide) {
 
 static PyObject *py_affine_u16(PyObject *self, PyObject *args) {
     return affine(args, 0);
+}
+
+KERNEL PyObject *affine_strip(PyObject *args) {
+    int height, width, first, stop;
+    PyObject *objects[5];
+    Py_buffer views[5] = {0};
+    if (!PyArg_ParseTuple(args, "OiiOOOiiO", &objects[0], &height, &width,
+                          &objects[1], &objects[2], &objects[3], &first, &stop, &objects[4])
+            || !valid_shape(height, width)) return NULL;
+    if (first < 0 || stop <= first || stop > height) {
+        PyErr_SetString(PyExc_ValueError, "Invalid affine strip bounds");
+        return NULL;
+    }
+    const Py_ssize_t cols = width;
+    const Py_ssize_t lengths[] = {2 * cols * height, 6 * 8, 8 * cols, 8 * cols,
+                                  4 * cols * (stop - first)};
+    if (!acquire_buffers(objects, views, lengths, 5, 4)) {
+        release_buffers(views, 5);
+        return NULL;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    warp_affine_u16(views[0].buf, height, width, views[1].buf, views[2].buf, views[3].buf,
+                    NULL, NULL, views[4].buf, NULL, 0, first, stop);
+    Py_END_ALLOW_THREADS
+    release_buffers(views, 5);
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_affine_strip(PyObject *self, PyObject *args) {
+    return affine_strip(args);
 }
 
 typedef struct {
@@ -377,7 +462,7 @@ KERNEL const void *read_affine_row(AffineRows *src, int row, int wide) {
     double range[2];
     warp_affine_u16(src->image, src->height, src->width, src->matrix,
                     src->column_x, src->column_y, src->blocks,
-                    src->row, range, wide, row, row + 1);
+                    src->row, NULL, range, wide, row, row + 1);
     if (range[0] < src->low) src->low = range[0];
     if (range[1] > src->high) src->high = range[1];
     return src->row;
@@ -760,6 +845,10 @@ static WIDE PyObject *wide_affine(PyObject *self, PyObject *args) {
     return affine(args, 1);
 }
 
+static WIDE PyObject *wide_affine_strip(PyObject *self, PyObject *args) {
+    return affine_strip(args);
+}
+
 static WIDE const void *wide_affine_row(void *context, int row) {
     return read_affine_row(context, row, 1);
 }
@@ -774,6 +863,7 @@ static WIDE PyObject *wide_translate(PyObject *self, PyObject *args) {
 #endif
 
 static PyMethodDef methods[] = {
+    {"affine_strip", py_affine_strip, METH_VARARGS, "Sample a composed transform into a float32 strip."},
     {"affine_u16", py_affine_u16, METH_VARARGS, "Resample a uint16 image."},
     {"affine_translate", py_affine_translate, METH_VARARGS, "Correct and translate rows."},
     {"translate_strip", py_translate_strip, METH_VARARGS, "Translate a strip using full-image coordinates."},
@@ -782,6 +872,7 @@ static PyMethodDef methods[] = {
 
 #ifdef HAVE_WIDE_KERNELS
 static PyMethodDef wide_methods[] = {
+    {"affine_strip", wide_affine_strip, METH_VARARGS, "Sample a composed transform into a float32 strip."},
     {"affine_u16", wide_affine, METH_VARARGS, "Resample a uint16 image."},
     {"affine_translate", wide_affine_translate, METH_VARARGS, "Correct and translate rows."},
     {"translate_strip", wide_translate, METH_VARARGS, "Translate a strip."},

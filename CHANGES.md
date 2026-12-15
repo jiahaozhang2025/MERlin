@@ -11,7 +11,8 @@ major change was made.
 
 - `Decode` now selects the accelerated CPU pipeline by default. The
   [detailed walkthrough](DETAILED_WALKTHROUGH.md#decode) covers installation,
-  compatibility, benchmark conditions and the previous settings.
+  compatibility and the previous settings. The [timing comparison](DETAILED_WALKTHROUGH.md#decode-speed-across-versions)
+  separates complete fields from smaller regions and reports where calls differ.
   - `decode_row_strip_height` defaults to `"auto"`. Compatible 2D translations
     and local filters run in 256-row strips. Other preprocessing recipes
     keep full planes, including depth registration and deconvolution.
@@ -19,6 +20,13 @@ major change was made.
     rows directly into round translation. Both bilinear interpolations
     retain double precision. Ambiguous clipping uses the full corrected
     frame. Rebuild the native extension to enable this automatically.
+  - `single_pass_warp` defaults to `false`. Enabling it in Decode combines
+    the two coordinate transforms before sampling and can change barcode
+    calls. [See the comparison](DETAILED_WALKTHROUGH.md#single-pass-warp).
+  - Adjacent strips reuse translated rows that both strips need for
+    filtering. Decode saves these rows before filtering to preserve the
+    original values. AVX-512 builds also check the corrected pixel range
+    in four independent groups. The analysis settings stay the same.
   - On supported AVX-512 CPUs, the Gaussian filter processes up to 384
     columns at a time when writing a decoder band. Smaller row buffers
     and reuse of neighboring pixels reduce memory traffic. The OpenCV
@@ -54,6 +62,19 @@ major change was made.
     stores constant metadata once per batch and stores varying columns
     separately. MERlin can read both layouts. Leave the default writer
     enabled for direct pandas HDF5 access.
+  - The optional [packed writer](docs/analysis/standard.md#packing-sparse-intensity-traces)
+    keeps a bitmap and the exact nonzero words for sparse per-bit traces.
+    Packed files need an updated MERlin reader. Existing files and the
+    default writer keep their original layouts.
+  - New compact and packed files use a 13-column filter summary plus
+    optional traces. Set `barcode_summary` to `full` to keep
+    `max_intensity` and `mean_distance`. The writer saves scale and
+    offset in place of global x or y arrays only when the reader can
+    reconstruct every coordinate bit for bit.
+  - Fresh compact and packed Decode runs defer standard global x and y
+    calculations to the reader. Filter summaries also skip computing peak
+    magnitude and mean distance in the native and NumPy spot extractors.
+    Rebuild the optional `_spot_groups` extension for the native speedup.
 - `softmax_temperature`: Controls optional softmax top-1 probabilities for
   machine-learning and confidence-based workflows.
 - `crop_in_image_space` (default true): Cuts each FOV to its crop region before

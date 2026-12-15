@@ -182,6 +182,43 @@ def expected(cropInImageSpace, cropWidth):
 
 class TilingCropTests(unittest.TestCase):
 
+    def test_compact_decode_uses_final_pixel_positions(self):
+        from merlin.analysis.globalalign import SimpleGlobalAlignment
+
+        ds = _DataSet()
+        ds.get_microns_per_pixel = lambda: .108
+        ds.get_fov_offset = lambda fov: GLOBAL_OFFSET
+        ds.tasks['GA'] = SimpleGlobalAlignment(ds)
+        for tiled in (None, 2):
+            for crop in (True, False):
+                for summary in ('filter', 'full'):
+                    task = decode.Decode(ds, {
+                        'preprocess_task': 'Pre', 'optimize_task': 'Opt',
+                        'global_align_task': 'GA', 'crop_width': 6,
+                        'crop_in_image_space': crop, 'tiling_factor': tiled,
+                        'barcode_write_backend': 'compact', 'barcode_summary': summary,
+                        'write_decoded_fovs': [], 'write_decoded_z': []}, 'Decode')
+                    task._pendingBarcodes = []
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        task._process_independent_z_slice(
+                            0, 0, None, np.ones(BITS), np.zeros(BITS), _Preprocess(),
+                            decoding.PixelBasedDecoder(_Codebook()))
+                    frame = task._pendingBarcodes[0]
+                    self.assertNotIn('global_x', frame)
+                    self.assertNotIn('global_y', frame)
+                    self.assertEqual('mean_distance' in frame, summary == 'full')
+                    self.assertEqual('max_intensity' in frame, summary == 'full')
+                    self.assertEqual(task._pendingWriteOptions['deferred_xy'],
+                                     (np.float32(.108), *GLOBAL_OFFSET))
+                    actual = frame[['barcode_id', 'x', 'y']].sort_values('barcode_id')
+                    expected_frame = expected(crop, 6)[['barcode_id', 'x', 'y']]
+                    np.testing.assert_array_equal(actual.to_numpy(), expected_frame.to_numpy())
+                    np.testing.assert_array_equal(frame.z, frame.global_z)
+                    self.assertIsNone(task._deferred_xy(_GlobalAlign(), 0))
+                    task.parameters['resumable_z_decoding'] = True
+                    self.assertFalse(task._filter_summary())
+                    self.assertIsNone(task._deferred_xy(ds.tasks['GA'], 0))
+
     def test_region_is_wider_than_crop_width(self):
         for cropWidth in (6, 0):
             bounds = decode.compute_crop_bounds(_DataSet(), 'Warp', 0,

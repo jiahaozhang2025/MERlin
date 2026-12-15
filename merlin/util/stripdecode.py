@@ -71,14 +71,20 @@ def _camera_copy(image):
     return np.ascontiguousarray(image)
 
 
-def _chromatic_inputs(image, color, correction):
-    """Return a source image and optional native affine parameters."""
+def _chromatic_matrix(color, correction):
     if correction is None or type(correction) is aberration.IdentityChromaticCorrector:
-        return image, None
+        return None
     transforms = correction.transformations[correction.referenceColor]
     if color == correction.referenceColor or color not in transforms:
+        return None
+    return transforms[color].params
+
+
+def _chromatic_inputs(image, color, correction):
+    """Return a source image and optional native affine parameters."""
+    matrix = _chromatic_matrix(color, correction)
+    if matrix is None:
         return image, None
-    matrix = transforms[color].params
     if (image.dtype != np.uint16 or matrix.shape != (3, 3)
             or not np.array_equal(matrix[2], [0, 0, 1])
             or not np.isfinite(matrix[:2]).all()
@@ -148,15 +154,17 @@ class _Translation:
                     self.maximum = max(self.maximum, 0.0)
                     break
 
-    def read(self, first, last):
+    def read(self, first, last, *, out=None):
+        if out is None:
+            out = np.empty((last - first, self.width), dtype=np.float32)
         if self.identity:
-            return self.image[first:last].astype(np.float32)
-        output = np.empty((last - first, self.width), dtype=np.float32)
+            out[:] = self.image[first:last]
+            return out
         y = tuple(axis[first:last] for axis in self.y)
         _strip_warp.translate_strip(
             self.image, self.height, self.width, last - first, self.image.itemsize,
-            *self.x, *y, self.scratch, self.minimum, self.maximum, output)
-        return output
+            *self.x, *y, self.scratch, self.minimum, self.maximum, out)
+        return out
 
     def sample(self, rows, cols):
         """Sample registered raw pixels before float32 filtering.
@@ -196,12 +204,13 @@ class _AffineRows:
         self.full = None
         self.zero = abs(dx) >= 1 or abs(dy) >= 1
 
-    def read(self, first, last, *, required_columns=slice(None)):
+    def read(self, first, last, *, required_columns=slice(None), out=None):
         """Only the requested columns are guaranteed to be clipped correctly."""
         if self.full is not None:
-            return self.full.read(first, last)
+            return self.full.read(first, last, out=out)
         height, width = self.image.shape
-        out = np.empty((last - first, width), dtype=np.float32)
+        if out is None:
+            out = np.empty((last - first, width), dtype=np.float32)
         y = tuple(axis[first:last] for axis in self.y)
         low, high = _strip_warp.affine_translate(
             self.image, height, width, last - first, *self.affine,
@@ -209,19 +218,19 @@ class _AffineRows:
         # A zero elsewhere in the affine image can relax the camera minimum.
         # If this strip might need clipping, resolve it on the full frame.
         if 0 < low < self.bounds[0] or high > self.bounds[1]:
-            return self._fallback(first, last)
+            return self._fallback(first, last, out)
         # The global corrected range contains the local one. Rounding to
         # float32 is monotone. A shift of at least one pixel guarantees
         # zero padding somewhere, so translation then has a zero lower bound.
         if ((not self.zero and out[:, required_columns].min() < np.float32(low))
                 or out.max() > np.float32(high)):
-            return self._fallback(first, last)
+            return self._fallback(first, last, out)
         return out
 
-    def _fallback(self, first, last):
+    def _fallback(self, first, last, out):
         self.image, extrema = _correct_full(self.image, *self.affine)
         self.full = _Translation(self.image, self.mapping, extrema)
-        return self.full.read(first, last)
+        return self.full.read(first, last, out=out)
 
 
 def _chromatic_frame(image, color, correction):
@@ -231,7 +240,50 @@ def _chromatic_frame(image, color, correction):
     return _correct_full(source, *affine)
 
 
-def _channel_plan(image, color, correction, mapping, *, stream):
+class _SinglePassRows:
+    """Sample a composed output-to-camera map once, only for opt-in Decode."""
+
+    def __init__(self, image, chromatic, mapping):
+        if not hasattr(_strip_warp, 'affine_strip'):
+            raise UnsupportedStripInput('Rebuild the native strip extension for single_pass_warp')
+        if (image.ndim != 2 or image.dtype != np.uint16 or chromatic.shape != (3, 3)
+                or not np.array_equal(chromatic[2], [0, 0, 1])):
+            raise UnsupportedStripInput('single_pass_warp requires 2D uint16 camera frames '
+                                        'and affine chromatic correction')
+        _round_shift(mapping)
+        # Both matrices are inverse maps. A registered output pixel first
+        # maps to the corrected frame, then to a raw camera coordinate.
+        matrix = np.asarray(chromatic, dtype=np.float64) @ mapping.params
+        self.matrix = np.ascontiguousarray(matrix[:2])
+        if (not np.isfinite(self.matrix).all()
+                or np.max(np.abs(self.matrix)) * (sum(image.shape) + 1) >= 1e8):
+            raise UnsupportedStripInput('Invalid composed transform for single_pass_warp')
+        self.image = _camera_copy(image)
+        h, w = image.shape
+        self.x, self.y = _column_terms(w, matrix[0, 0], matrix[1, 0])
+        # Match constant-zero warp clipping over the full frame, even for
+        # a cropped strip. Each affine axis reaches its extrema at corners.
+        x = self.x[[0, -1]] + np.array([[0.], [matrix[0, 1] * (h - 1)]]) + matrix[0, 2]
+        y = self.y[[0, -1]] + np.array([[0.], [matrix[1, 1] * (h - 1)]]) + matrix[1, 2]
+        zero = x.min() <= -1 or x.max() >= w or y.min() <= -1 or y.max() >= h
+        self.minimum = 0 if zero else self.image.min()
+
+    def read(self, first, last, *, out=None):
+        h, w = self.image.shape
+        if out is None:
+            out = np.empty((last - first, w), dtype=np.float32)
+        _strip_warp.affine_strip(self.image, h, w, self.matrix, self.x, self.y, first, last, out)
+        if self.minimum:
+            np.maximum(out, self.minimum, out=out)
+        return out
+
+
+def _channel_plan(image, color, correction, mapping, *, stream, single_pass_warp=False):
+    if single_pass_warp:
+        matrix = _chromatic_matrix(color, correction)
+        if matrix is not None:
+            return _SinglePassRows(image, matrix, mapping)
+        return _Translation(image, mapping)
     if stream and hasattr(_strip_warp, 'affine_translate'):
         source, affine = _chromatic_inputs(image, color, correction)
         if affine is not None:
@@ -418,8 +470,8 @@ def _filter_strip(task, image, *, region=None, out=None):
     return image
 
 
-def _load_plans(task, fov, z, correction, raw_reader, *, stream):
-    """Load each bit once, in codebook order, and plan its two warps."""
+def _load_plans(task, fov, z, correction, raw_reader, *, stream, single_pass_warp=False):
+    """Load each bit once, in codebook order, and plan its sampling."""
     _check_preprocess(task, correction)
     dataset = task.dataSet
     z_position = dataset.z_index_to_position(z)
@@ -432,7 +484,8 @@ def _load_plans(task, fov, z, correction, raw_reader, *, stream):
         raw = raw_reader(channel, fov, z_position)
         color = org.get_data_channel_color(channel)
         mapping = task.warpTask.get_transformation(fov, channel)
-        plans.append(_channel_plan(raw, color, correction, mapping, stream=stream))
+        plans.append(_channel_plan(raw, color, correction, mapping, stream=stream,
+                                   single_pass_warp=single_pass_warp))
         del raw
     return plans
 
@@ -443,7 +496,7 @@ def prepare_plane(task, fov, z, correction, raw_reader=None):
 
 
 def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader=None,
-                 *, prepared=None, direct_traces=False):
+                 *, prepared=None, direct_traces=False, single_pass_warp=False):
     """Decode through row bands and return whole-plane arrays and preprocessing time.
 
     The callback receives a reusable band and its slice in output coordinates.
@@ -453,9 +506,12 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
     """
     started = perf_counter()
     if prepared is None:
-        plans = _load_plans(task, fov, z, correction, raw_reader, stream=True)
+        plans = _load_plans(task, fov, z, correction, raw_reader, stream=True,
+                            single_pass_warp=single_pass_warp)
         image_height, image_width = _plane_shape(plans)[1:]
     else:
+        if single_pass_warp:
+            raise UnsupportedStripInput('single_pass_warp cannot resample a prepared plane')
         plans = prepared.plans
         image_height, image_width = prepared.shape[1:]
     r0, r1, c0, c1 = crop if crop is not None else (0, image_height, 0, image_width)
@@ -469,6 +525,14 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
     traces = np.empty((len(plans), rows, cols), np.float32) if direct_traces else None
     # A flat allocation keeps even the shorter final band contiguous.
     buffer = np.empty(len(plans) * min(height, rows) * cols, dtype=np.float32)
+    # Save the raw, translated overlap before a filter can mutate its input.
+    # Only one channel needs a full working strip. Limit the per-channel
+    # cache to a single strip boundary, even for unusually large blurs.
+    reuse = 0 < 2 * halo <= height < rows
+    if reuse:
+        saved = np.empty((len(plans), 2 * halo, image_width), dtype=np.float32)
+        scratch = np.empty((min(image_height, height + 2 * halo), image_width), dtype=np.float32)
+    common = 0
     for row in range(0, rows, height):
         started = perf_counter()
         stop = min(rows, row + height)
@@ -478,12 +542,23 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
         band = buffer[:len(plans) * (stop - row) * cols].reshape(
             len(plans), stop - row, cols)
         region = (inner, slice(c0, c1))
+        # The next strip begins at r0 + stop - halo. At the bottom of
+        # the image the overlap may contain the entire last short strip.
+        keep = last - (r0 + stop - halo) if reuse and stop < rows else 0
         for index, plan in enumerate(plans):
-            if isinstance(plan, _AffineRows):
-                aligned = plan.read(first, last, required_columns=required_columns)
+            options = {'required_columns': required_columns} if isinstance(plan, _AffineRows) else {}
+            if reuse:
+                aligned = scratch[:last - first]
+                if common:
+                    aligned[:common] = saved[index, :common]
+                if first + common < last:
+                    plan.read(first + common, last, out=aligned[common:], **options)
+                if keep:
+                    saved[index, :keep] = aligned[-keep:]
             else:
-                aligned = plan.read(first, last)
+                aligned = plan.read(first, last, **options)
             _filter_strip(task, aligned, region=region, out=band[index])
+        common = keep
         processing_seconds += perf_counter() - started
 
         region_rows = slice(row, stop)

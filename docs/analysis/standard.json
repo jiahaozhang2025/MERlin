@@ -86,6 +86,7 @@
         "distance_threshold": 0.8,
         "remove_z_duplicated_barcodes": false,
         "resumable_z_decoding": false,
+        "single_pass_warp": false,
         "per_z_slice_num_threads": 1,
         "extract_intensity_traces": true,
         "write_threshold_cache": true,

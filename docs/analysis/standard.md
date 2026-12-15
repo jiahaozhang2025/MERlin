@@ -85,6 +85,21 @@ The example keeps sampled diagnostic images for preprocessing, decoding
 and filtering. It skips intermediate Optimize TIFFs and starts each
 Decode fragment fresh.
 
+### Optional single-pass warp
+
+The Decode parameter `"single_pass_warp": false` keeps chromatic correction
+and round translation as separate interpolations. Omitting it has the same
+effect. Set it to `true` in **Decode** to sample the camera image once using
+the composed transform. Optimize and readouts without chromatic correction
+keep their existing behavior.
+
+This option changes which barcodes pass filtering. Use a new Decode output
+and rerun Threshold and Filter05 when switching modes. It requires native
+CPU row-strip decoding, 2D uint16 camera images for corrected channels,
+affine chromatic transforms and pure round translations. Rebuild the native
+extension after updating MERlin. See the
+[single-pass comparison](../../DETAILED_WALKTHROUGH.md#single-pass-warp).
+
 ### Choosing what to store per barcode
 
 For calls, positions and adaptive filtering, set
@@ -115,23 +130,34 @@ Filter05 can select calls with either output. Both settings preserve
 
 ### Optional compact barcode files
 
-To keep every column from the standard example, add only
-`"barcode_write_backend": "compact"` to the **Decode** parameters.
-The example will still write the per-bit traces and threshold cache.
-
-If you need just the 15 common columns, use the settings below.
-Threshold can read its four inputs directly from the compact file.
+For new compact and packed files, `"barcode_summary": "filter"` is
+the default. These 13 columns cover positions, assignments, spot size
+and the measurements used by the standard adaptive filter. Threshold
+reads four columns directly from the primary file.
 
 ```json
 {
   "barcode_write_backend": "compact",
+  "barcode_summary": "filter",
   "extract_intensity_traces": false,
   "write_threshold_cache": false
 }
 ```
 
-Compact storage is lossless for the columns you request. Set
-`extract_intensity_traces` to true to preserve all per-bit values as well.
+**Omitted measurements.** The filter uses `mean_intensity`, `min_distance`
+and `area`. It does not need `max_intensity` or `mean_distance`, so the
+filter summary omits both. They cannot be recovered from this file.
+Use `"barcode_summary": "full"` for those two measurements, for the
+`get_barcode_distances()` mean-distance API or for later reanalysis
+that requires them. The default batched output stays unchanged.
+Per-bit traces are a separate choice.
+
+The MERlin reader still returns all six coordinates. With the standard
+alignment, a fresh compact or packed Decode saves pixel size and stage
+offsets directly. It computes global x and y only when requested during
+reading. For custom alignments the writer checks every coordinate before
+using that formula and stores any nonmatching axis in full. The reader
+needs no external position file to restore the coordinates.
 When every row in a batch shares a field number, z value, global z value
 or cell assignment, MERlin stores that value once. It keeps all individual
 values for a column that varies, including different cells in one plane.
@@ -142,6 +168,39 @@ format. Keep the default `"batched"` writer if a script uses
 `pandas.read_hdf(path, "barcodes")`, reads PyTables rows directly or runs
 an older MERlin release. Existing FOV files retain their original format
 on append. Use a fresh Decode task when changing formats.
+For faster extraction, rebuild the optional `_spot_groups` extension.
+Fresh filter-summary runs skip computing the two unused measurements.
+Resumable runs keep the full calculation to support older files.
+
+### Packing sparse intensity traces
+
+If you need per-readout measurements, these **Decode** parameters
+keep all of them and avoid a duplicate copy of the four threshold inputs.
+
+```json
+{
+  "barcode_write_backend": "packed",
+  "barcode_summary": "filter",
+  "extract_intensity_traces": true,
+  "write_threshold_cache": false
+}
+```
+
+For a 22-bit codebook this stores 35 columns. To keep all 37 columns
+of the standard example, change `barcode_summary` to `"full"`.
+This uses the compact layout with a presence bitmap for sparse
+`intensity_*` columns. Each missing word expands to an exact positive
+zero. Every other value keeps its original float32 bits, including small
+signals. Dense traces retain ordinary array compression. Packing can
+save time and space when many readouts are zero. If traces are already
+off, use `compact` instead. The threshold cache is independent of the
+trace encoding and can still be enabled.
+
+Start a fresh Decode task. All processes reading these files need a
+MERlin version that supports the packed layout. Rebuild the optional
+`_barcode_rows` extension for speed. A NumPy fallback can read and write
+the same format without it. Direct pandas HDF5 access requires the
+default `batched` writer.
 
 ### Threshold cache
 

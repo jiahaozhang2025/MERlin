@@ -87,8 +87,116 @@ done:
     return result;
 }
 
+/* A trace contains ceil(n/32) bitmap words, then the nonzero uint32
+   words in row order. Integer tests preserve -0.0 and NaN payloads.
+   Validate lengths before each expansion, even for a damaged file. */
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && \
+        __GNUC__ >= 8 && !defined(__clang__)
+#include <immintrin.h>
+#define TRACE_SIMD __attribute__((target("avx512f,popcnt")))
+
+static TRACE_SIMD size_t compress32(const uint32_t *src, uint32_t *dst,
+                                    uint32_t *mask) {
+    __m512i a = _mm512_loadu_si512(src);
+    __m512i b = _mm512_loadu_si512(src + 16);
+    unsigned low = _mm512_test_epi32_mask(a, a);
+    unsigned high = _mm512_test_epi32_mask(b, b);
+    *mask = low | (high << 16);
+    _mm512_mask_compressstoreu_epi32(dst, low, a);
+    _mm512_mask_compressstoreu_epi32(dst + __builtin_popcount(low), high, b);
+    return __builtin_popcount(*mask);
+}
+
+static TRACE_SIMD size_t expand32(const uint32_t *src, uint32_t *dst,
+                                  uint32_t mask, size_t available) {
+    size_t count = __builtin_popcount(mask);
+    if (count <= available) {
+        _mm512_storeu_si512(dst, _mm512_maskz_expandloadu_epi32(mask, src));
+        src += __builtin_popcount(mask & 65535);
+        _mm512_storeu_si512(dst + 16, _mm512_maskz_expandloadu_epi32(mask >> 16, src));
+    }
+    return count;
+}
+#endif
+
+static PyObject *trace_words(PyObject *args, int encode) {
+    Py_buffer src = {0}, dst = {0};
+    PyObject *a, *b, *result = NULL;
+    int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OO", &a, &b)) return NULL;
+    if (PyObject_GetBuffer(a, &src, flags) < 0) return NULL;
+    if (PyObject_GetBuffer(b, &dst, flags | PyBUF_WRITABLE) < 0) goto done;
+    if (src.ndim != 1 || dst.ndim != 1 || src.itemsize != 4 || dst.itemsize != 4 ||
+        strcmp(src.format, "I") || strcmp(dst.format, "I") ||
+        (uintptr_t)src.buf % 4 || (uintptr_t)dst.buf % 4 ||
+        src.len <= 0 || dst.len <= 0 ||
+        ((uintptr_t)dst.buf < (uintptr_t)src.buf + src.len &&
+         (uintptr_t)src.buf < (uintptr_t)dst.buf + dst.len)) {
+        PyErr_SetString(PyExc_ValueError, "Expected separate uint32 trace buffers");
+        goto done;
+    }
+    size_t n = (encode ? src.len : dst.len) / 4;
+    size_t words = (encode ? dst.len : src.len) / 4;
+    size_t header = (n + 31) / 32;
+    if (words < header || (encode && words - header < n)) goto invalid;
+    uint32_t *dense = encode ? src.buf : dst.buf;
+    uint32_t *packed = encode ? dst.buf : src.buf;
+    size_t pos = header, i = 0;
+#ifdef TRACE_SIMD
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("popcnt")) {
+        for (; i + 32 <= n; i += 32) {
+            if (encode) {
+                pos += compress32(dense + i, packed + pos, packed + i / 32);
+            } else {
+                pos += expand32(packed + pos, dense + i, packed[i / 32], words - pos);
+                if (pos > words) goto invalid;
+            }
+        }
+    }
+#endif
+    for (; i < n; i += 32) {
+        size_t count = n - i < 32 ? n - i : 32;
+        if (encode) {
+            uint32_t mask = 0;
+            for (size_t j = 0; j < count; j++) {
+                uint32_t value = dense[i + j];
+                packed[pos] = value;
+                pos += value != 0;
+                mask |= (uint32_t)(value != 0) << j;
+            }
+            packed[i / 32] = mask;
+        } else {
+            uint32_t mask = packed[i / 32];
+            for (size_t j = 0; j < count; j++, mask >>= 1) {
+                if ((mask & 1) && pos == words) goto invalid;
+                dense[i + j] = (mask & 1) ? packed[pos++] : 0;
+            }
+            if (mask) goto invalid;
+        }
+    }
+    if (!encode && pos != words) goto invalid;
+    result = PyLong_FromSize_t(pos);
+    goto done;
+invalid:
+    PyErr_SetString(PyExc_ValueError, "Invalid packed trace length or bitmap");
+done:
+    PyBuffer_Release(&dst);
+    PyBuffer_Release(&src);
+    return result;
+}
+
+static PyObject *pack_trace(PyObject *self, PyObject *args) {
+    return trace_words(args, 1);
+}
+
+static PyObject *unpack_trace(PyObject *self, PyObject *args) {
+    return trace_words(args, 0);
+}
+
 static PyMethodDef methods[] = {
     {"pack", pack_rows, METH_VARARGS, "Interleave numeric barcode columns."},
+    {"pack_trace", pack_trace, METH_VARARGS, "Encode a trace into uint32 words."},
+    {"unpack_trace", unpack_trace, METH_VARARGS, "Expand a trace into uint32 words."},
     {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef module = {

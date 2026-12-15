@@ -10,9 +10,41 @@ import numpy as np
 import pandas
 import tables
 
+from merlin.util import tracepack
+
 
 ROOT = 'merlin_barcodes'
 _UNIFORM = {'fov', 'z', 'global_z', 'cell_index'}
+EXTRA_SUMMARIES = {'max_intensity', 'mean_distance'}
+_AXES = {'global_x': 'x', 'global_y': 'y'}
+
+
+def _schema(root):
+    schema = json.loads(root._v_attrs.schema)
+    if schema[0] in (1, 2):
+        # The original versions had separate compact and packed schemas.
+        return (*schema, schema[0] == 2)
+    if schema[0] == 3:
+        return tuple(schema)
+    raise ValueError('Unsupported compact barcode schema')
+
+
+def _project(local, scale, offset):
+    # SimpleGlobalAlignment multiplies float32 coefficients and centroids
+    # in float64 before the barcode database rounds the result to float32.
+    result = np.multiply(local, scale, dtype=np.float64)
+    result += offset
+    return result.astype(np.float32)
+
+
+def _matches(local, values, transform):
+    # Keep the scratch arrays small. Fall back even for a one-bit difference.
+    for start in range(0, len(values), 65536):
+        sl = slice(start, start + 65536)
+        predicted = _project(local[sl], *transform)
+        if not np.array_equal(predicted.view('u4'), values[sl].view('u4')):
+            return False
+    return True
 
 
 def _write_array(group, key, values, filters):
@@ -24,13 +56,33 @@ def _write_array(group, key, values, filters):
     node[:] = values
 
 
-def append(store, frame, types, complib, level):
+def append(store, frame, types, complib, level, packed=False,
+           summary='filter', transform=None, deferred=False):
     """Publish a complete part only after writing all its columns."""
     if frame.index.name is not None and not isinstance(frame.index.name, str):
         raise ValueError('Compact barcode tables require a string or unnamed index')
+    if summary not in ('filter', 'full'):
+        raise ValueError('barcode_summary must be filter or full')
+    h5 = store.get_node('/')._v_file
+    version = 3
+    omit = EXTRA_SUMMARIES if summary == 'filter' else set()
+    if ROOT in store:
+        version, _, existing, packed = _schema(store.get_node(ROOT))
+        omit = EXTRA_SUMMARIES.difference(dict(existing))
     fields = [(name, np.dtype(types.get(name, dtype)).str)
-              for name, dtype in frame.dtypes.items()]
-    schema = json.dumps([1, frame.index.name, fields])
+              for name, dtype in frame.dtypes.items() if name not in omit]
+    if deferred:
+        # Restore the same logical order as an eager Decode. The two
+        # coordinates are virtual columns, with no temporary arrays.
+        if (version != 3 or transform is None or not _AXES.keys().isdisjoint(frame)
+                or not {'x', 'y', 'global_z'}.issubset(frame)):
+            raise ValueError('Invalid deferred barcode coordinates')
+        after_z = [name for name, _ in fields].index('global_z') + 1
+        fields[after_z:after_z] = [(name, np.dtype('f4').str) for name in _AXES]
+    schema = [version, frame.index.name, fields]
+    if version == 3:
+        schema.append(packed)
+    schema = json.dumps(schema)
     filters = (tables.Filters(complevel=level, complib=complib) if level
                else tables.Filters(complevel=0))
     # Bit shuffle groups equivalent bit positions across neighboring
@@ -38,7 +90,6 @@ def append(store, frame, types, complib, level):
     traces = (tables.Filters(complevel=level, complib=complib,
                              shuffle=False, bitshuffle=True)
               if level and complib == 'blosc:lz4' else filters)
-    h5 = store.get_node('/')._v_file
     if ROOT in store:
         root = store.get_node(ROOT)
         if root._v_attrs.schema != schema:
@@ -59,6 +110,9 @@ def append(store, frame, types, complib, level):
         _write_array(batch, 'index', np.ascontiguousarray(frame.index), filters)
 
     for i, (name, dtype) in enumerate(fields):
+        if deferred and name in _AXES:
+            batch._v_attrs[name] = transform[[0, 1 if name == 'global_x' else 2]]
+            continue
         values = np.ascontiguousarray(frame[name].to_numpy(), dtype=dtype)
         key = 'c%d' % i
         if name in _UNIFORM:
@@ -66,6 +120,19 @@ def append(store, frame, types, complib, level):
             bits = values.view('u%d' % values.itemsize)
             if np.all(bits == bits[0]):
                 h5.create_array(batch, key, obj=values[:1].reshape(()))
+                continue
+        if version == 3 and transform is not None and name in _AXES:
+            axis = _AXES[name]
+            local = frame[axis].to_numpy(dtype=np.float32)
+            coeff = transform[[0, 1 if axis == 'x' else 2]]
+            if _matches(local, values, coeff):
+                batch._v_attrs[name] = coeff
+                continue
+        if (packed and name.startswith('intensity_')
+                and values.dtype == np.float32):
+            encoded = tracepack.encode(values)
+            if encoded is not None:
+                h5.create_array(batch, 'p%d' % i, obj=encoded)
                 continue
         _write_array(batch, key, values,
                      traces if name.startswith('intensity_') else filters)
@@ -84,9 +151,7 @@ class CompactTable:
 
     def __init__(self, store):
         root = store.get_node(ROOT)
-        version, self.index_name, fields = json.loads(root._v_attrs.schema)
-        if version != 1:
-            raise ValueError('Unsupported compact barcode schema')
+        self.version, self.index_name, fields, self.packed = _schema(root)
         self.columns = [name for name, _ in fields]
         self.fields = {name: ('c%d' % i, np.dtype(dtype))
                        for i, (name, dtype) in enumerate(fields)}
@@ -99,9 +164,10 @@ class CompactTable:
     def _allocate(self, columns, count):
         return {c: np.empty(count, dtype=self.fields[c][1]) for c in columns}
 
-    def _read(self, batch, start, stop, dest, offset, positions=None):
+    def _read(self, batch, start, stop, dest, offset, positions=None, cache=None):
         """Fill a slice of the destination, reading one column at a time."""
         count = stop - start if positions is None else len(positions)
+        derived = []
         for name, array in dest.items():
             out = array[offset:offset + count]
             key, _ = self.fields[name]
@@ -109,6 +175,17 @@ class CompactTable:
                 first = int(batch._v_attrs.start) + start
                 out[:] = (np.arange(first, first + count, dtype=np.int64)
                           if positions is None else first + positions)
+                continue
+            if self.version == 3 and name in _AXES and key not in batch:
+                derived.append(name)
+                continue
+            if (self.packed and name and name.startswith('intensity_')
+                    and array.dtype == np.float32 and key not in batch):
+                node = batch._f_get_child('p' + key[1:])
+                values = out if positions is None else np.empty(stop - start, array.dtype)
+                tracepack.read(node, int(batch._v_attrs.rows), start, stop, values, cache)
+                if positions is not None:
+                    out[:] = values[positions]
                 continue
             node = batch._f_get_child(key)
             if node.shape == ():
@@ -118,6 +195,16 @@ class CompactTable:
             else:
                 # A selection need not load an entire table into memory.
                 out[:] = node.read(start, stop)[positions]
+        # The caller can request global columns alone or before local ones.
+        for name in derived:
+            axis = _AXES[name]
+            if axis in dest:
+                local = dest[axis][offset:offset + count]
+            else:
+                local = batch._f_get_child(self.fields[axis][0]).read(start, stop)
+                if positions is not None:
+                    local = local[positions]
+            dest[name][offset:offset + count] = _project(local, *batch._v_attrs[name])
 
     def blocks(self, columns, chunk_size, start=0):
         """Read only requested columns, including slices spanning appends."""
@@ -127,12 +214,13 @@ class CompactTable:
             if start >= rows:
                 start -= rows
                 continue
+            cache = {}
             while start < rows:
                 if not used:
                     size = min(remaining, chunk_size)
                     block = self._allocate(columns, size)
                 end = min(rows, start + size - used)
-                self._read(batch, start, end, block, used)
+                self._read(batch, start, end, block, used, cache=cache)
                 used += end - start
                 start = end
                 if used == size:
