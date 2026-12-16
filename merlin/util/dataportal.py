@@ -1,6 +1,4 @@
 import os
-import boto3
-import botocore
 try:
     from google.cloud import storage
     from google.cloud import exceptions
@@ -117,6 +115,7 @@ class S3DataPortal(DataPortal):
         t = parse.urlparse(basePath)
         self._bucketName = t.netloc
         self._prefix = t.path.strip('/')
+        import boto3
         self._s3 = boto3.resource('s3', **kwargs)
 
     def is_available(self):
@@ -298,6 +297,7 @@ class S3FilePortal(FilePortal):
         self._bucketName = t.netloc
         self._prefix = t.path.strip('/')
         if s3 is None:
+            import boto3
             self._s3 = boto3.resource('s3')
         else:
             self._s3 = s3
@@ -305,6 +305,7 @@ class S3FilePortal(FilePortal):
         self._fileHandle = self._s3.Object(self._bucketName, self._prefix)
 
     def exists(self):
+        import botocore.exceptions
         try:
             self._fileHandle.load()
         except botocore.exceptions.ClientError as e:

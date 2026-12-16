@@ -1,3 +1,5 @@
+"""Utility functions for pixel based decoding."""
+from functools import cached_property, lru_cache
 import numpy as np
 import pandas
 import cv2
@@ -6,7 +8,6 @@ from typing import Tuple
 from typing import Dict
 from skimage import measure
 from skimage import morphology
-from sklearn.neighbors import NearestNeighbors
 import gc
 from concurrent.futures import ThreadPoolExecutor
 
@@ -23,16 +24,24 @@ try:
 except ImportError:
     _sparse_decode = None
 
-try:
-    import torch
-    TORCH_AVAILABLE = True
-except ImportError:
-    torch = None
-    TORCH_AVAILABLE = False
 
-"""
-Utility functions for pixel based decoding.
-"""
+@lru_cache(maxsize=1)
+def _get_torch():
+    """Defer the optional backend until a decoder actually requests it."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    return torch
+
+
+def __getattr__(name):
+    # Preserve the existing public attributes for callers and plugins.
+    if name == 'TORCH_AVAILABLE':
+        return _get_torch() is not None
+    if name == 'torch':
+        return _get_torch()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def crop_widths(cropWidth) -> Tuple[int, int, int, int]:
@@ -290,7 +299,8 @@ class PixelBasedDecoder(object):
             self, pixels_to_decode: np.ndarray, chunk_size: int,
             softmax_temperature: float = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if not TORCH_AVAILABLE:
+        torch = _get_torch()
+        if torch is None:
             return self._decode_pixels_by_similarity_numpy(
                 pixels_to_decode, chunk_size, softmax_temperature)
 
@@ -331,9 +341,19 @@ class PixelBasedDecoder(object):
 
         return best_indices, best_dists, top1_probability
                        
+    @cached_property
+    def _sparse_plan(self):
+        """The codebook is fixed across every band matched by this decoder."""
+        book = self._decodingMatrix.astype(np.float32, copy=False)
+        if (len(book) < 2 or not np.all((book == 0) | (book == 0.5))
+                or not np.all(np.count_nonzero(book, axis=1) == 4)):
+            return None
+        # np.nonzero traverses each row in ascending bit order, as in GEMM.
+        return np.ascontiguousarray(np.nonzero(book)[1].reshape(-1, 4), np.int32)
+
     def _try_sparse_decode(self, images, scales, backgrounds, distanceThreshold,
                            magnitudeThreshold, decodeMask, chunkSize, returnTraces,
-                           traceOutput=None):
+                           traceOutput=None, fused=False):
         """Match normalized weight-four codewords, or defer to blocked Torch."""
         if not hasattr(_sparse_decode, 'match'):
             return None
@@ -353,12 +373,9 @@ class PixelBasedDecoder(object):
                 or not np.all(scales > 0) or not np.isfinite(scales).all()
                 or not np.isfinite(backgrounds).all()):
             return None
-        book = self._decodingMatrix.astype(np.float32, copy=False)
-        if (len(book) < 2 or not np.all((book == 0) | (book == 0.5))
-                or not np.all(np.count_nonzero(book, axis=1) == 4)):
+        plan = self._sparse_plan
+        if plan is None:
             return None
-        # np.nonzero traverses each row in ascending bit order, as in GEMM.
-        plan = np.ascontiguousarray(np.nonzero(book)[1].reshape(-1, 4), np.int32)
         pixels = images.reshape(bits, -1)
         size = rows * cols
         decoded = np.empty(size, np.int32)
@@ -376,6 +393,30 @@ class PixelBasedDecoder(object):
                   or np.may_share_memory(traceOutput, images)):
                 raise ValueError("Invalid sparse trace destination")
             normalized = traceOutput.reshape(bits, size)
+        if fused and hasattr(_sparse_decode, 'fused'):
+            # For four equal nonzero weights (1/2), maximizing the raw
+            # four-channel sum gives the winner. Only its distance needs
+            # the norm of the entire trace. Float32 can change close calls.
+            started = time.perf_counter()
+            with np.errstate(over='ignore', under='ignore'):
+                inv = (1.0 / scales).astype(np.float32)
+                bg = backgrounds.astype(np.float32)
+            if (np.isfinite(inv).all() and np.all(inv > 0) and np.isfinite(bg).all()
+                    and (normalized is None or normalized.flags.aligned)):
+                _sparse_decode.fused(pixels, inv, bg, plan, decoded, magnitudes,
+                                     distances, normalized)
+                if np.isfinite(magnitudes).all() and np.isfinite(distances).all():
+                    inactive = magnitudes < magnitudeThreshold
+                    if decodeMask is not None:
+                        inactive |= ~(decodeMask.ravel() > 0)
+                    decoded[inactive | (distances > distanceThreshold)] = -1
+                    distances[inactive] = 2.0
+                    self.last_decode_timings.update(
+                        decode_core_seconds=time.perf_counter() - started)
+                    return (decoded.reshape(rows, cols), magnitudes.reshape(rows, cols),
+                            traceOutput if returnTraces else None,
+                            distances.reshape(rows, cols))
+
         scaleSeconds = matchSeconds = 0.0
         # Bound the working set even when called on a whole plane.
         blockSize = 8192
@@ -409,6 +450,7 @@ class PixelBasedDecoder(object):
 
         # Keep Torch's sqrt rounding. Rejected active pixels keep their
         # measured distance, whereas excluded pixels have the sentinel 2.
+        torch = _get_torch()
         scores = torch.from_numpy(distances)
         scores.neg_().add_(1.0).mul_(2.0).clamp_min_(0.0).sqrt_()
         decoded[(~active) | (distances > distanceThreshold)] = -1
@@ -431,6 +473,7 @@ class PixelBasedDecoder(object):
         magnitudes = np.empty((rows, cols), dtype=np.float32)
         normalized = (np.empty(images.shape, dtype=np.float32)
                       if returnTraces else None)
+        torch = _get_torch()
         weights = torch.from_numpy(
             self._decodingMatrix.astype(np.float32, copy=False)).T
         rowIndexes = np.arange(min(chunkSize, rowBlock * cols))
@@ -534,6 +577,9 @@ class PixelBasedDecoder(object):
                 for the trace map when accumulatePixelTraces is False.
                 'sparse' uses the optional weight-four CPU kernel when
                 supported and falls back to 'blocked' otherwise.
+                'fused' opts into experimental float32 calibration and
+                winner-first scoring with the same weight-four restriction.
+                It can change assignments and falls back to 'sparse'.
                 Other metrics and filtering use the existing implementation.
             
         Returns:
@@ -550,8 +596,8 @@ class PixelBasedDecoder(object):
         """
         self.last_decode_timings = {}
         self.last_softmax_top1_probability = None
-        if dotProductBackend not in ('torch', 'blocked', 'sparse'):
-            raise ValueError('dotProductBackend must be torch, blocked or sparse')
+        if dotProductBackend not in ('torch', 'blocked', 'sparse', 'fused'):
+            raise ValueError('dotProductBackend must be torch, blocked, sparse or fused')
 
         if tilingFactor is not None and tilingFactor > 1:
             image_shape = imageData.shape[1:]
@@ -698,15 +744,16 @@ class PixelBasedDecoder(object):
         if backgrounds is None:
             backgrounds = self._backgrounds
 
-        if (dotProductBackend in ('blocked', 'sparse') and distanceMetric == 'dot_product'
-                and lowPassSigma == 0 and TORCH_AVAILABLE):
+        if (dotProductBackend in ('blocked', 'sparse', 'fused') and distanceMetric == 'dot_product'
+                and lowPassSigma == 0 and _get_torch() is not None):
             chunkSize = int(decodeChunkSize)
             if chunkSize < 1:
                 raise ValueError('decodeChunkSize must be positive')
-            if dotProductBackend == 'sparse':
+            if dotProductBackend in ('sparse', 'fused'):
                 result = self._try_sparse_decode(
                     imageData, scaleFactors, backgrounds, distanceThreshold,
-                    magnitudeThreshold, decodeMask, chunkSize, accumulatePixelTraces, _traceOutput)
+                    magnitudeThreshold, decodeMask, chunkSize, accumulatePixelTraces,
+                    _traceOutput, fused=dotProductBackend == 'fused')
                 if result is not None:
                     return result
             return self._decode_dot_product_blocks(
@@ -785,6 +832,7 @@ class PixelBasedDecoder(object):
 
             # 3. Nearest Neighbors Path
             else:
+                from sklearn.neighbors import NearestNeighbors
                 metric_arg = 'euclidean' if distanceMetric is None else distanceMetric
                 jobs_arg = neighborNumJobs if neighborNumJobs is not None else -1
                 

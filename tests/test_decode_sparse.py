@@ -26,6 +26,16 @@ class SparseDecodeTest(unittest.TestCase):
         self.book = matrix
         self.model = decoding.PixelBasedDecoder(Codebook(matrix))
 
+    def test_sparse_plan_is_shared_by_bands_and_local_to_one_codebook(self):
+        plan = self.model._sparse_plan
+        self.assertIs(plan, self.model._sparse_plan)
+        np.testing.assert_array_equal(plan, np.nonzero(self.book)[1].reshape(-1, 4))
+        other = self.book.copy()
+        other[0] = 0
+        other[0, :3] = 1
+        self.assertIsNone(decoding.PixelBasedDecoder(Codebook(other))._sparse_plan)
+        self.assertIs(plan, self.model._sparse_plan)
+
     def check_outputs(self, images, expectNative, **kwargs):
         options = dict(lowPassSigma=0, decodeChunkSize=2048)
         options.update(kwargs)
@@ -113,6 +123,97 @@ class SparseDecodeTest(unittest.TestCase):
                                                   direct_traces=True)
         expected = np.concatenate(seen, axis=1)
         np.testing.assert_array_equal(result[2].view('u4'), expected.view('u4'))
+
+    def test_fused_without_native_extension_uses_blocked(self):
+        images = self.rng.random((22, 3, 19), dtype=np.float32)
+        opts = dict(lowPassSigma=0, magnitudeThreshold=0, distanceThreshold=.8)
+        expected = self.model.decode_pixels(images, dotProductBackend='blocked', **opts)
+        with patch.object(decoding, '_sparse_decode', None):
+            actual = self.model.decode_pixels(images, dotProductBackend='fused', **opts)
+        for a, b in zip(actual, expected):
+            np.testing.assert_array_equal(a, b)
+
+    @unittest.skipUnless(hasattr(decoding._sparse_decode, 'fused'), 'requires AVX-512 kernel')
+    def test_fused_winner_first_with_strided_traces(self):
+        # Use a different codebook width, a partial vector and a mask.
+        bits = 13
+        book = np.zeros((29, bits), np.int32)
+        for row in book:
+            row[self.rng.choice(bits, size=4, replace=False)] = 1
+        model = decoding.PixelBasedDecoder(Codebook(book))
+        x = self.rng.uniform(-2, 7, (bits, 3, 67)).astype('f4')
+        bg = np.linspace(-1., 2., bits)
+        scales = np.linspace(.4, 1.7, bits)
+        mask = self.rng.integers(-1, 3, x.shape[1:])
+        values = (x - bg.astype('f4')[:, None, None]) * (
+            (1 / scales).astype('f4')[:, None, None])
+        # Fused multiply-add rounds once at the end of each squared term.
+        norm = np.zeros_like(x[0])
+        for v in values:
+            norm = (norm + v.astype('f8') ** 2).astype('f4')
+        norm = np.sqrt(norm)
+        a, b, c, d = values[model._sparse_plan.T]
+        scores = (a + b) + (c + d)
+        expected = np.argmax(scores, axis=0)
+        distance = np.sqrt(np.maximum(0., 2. - scores.max(axis=0) / norm))
+        inactive = (mask <= 0) | (norm < 10)
+        expected[inactive | (distance > .85)] = -1
+        distance[inactive] = 2
+        self.assertTrue(np.any(expected >= 0))
+        out = np.full((bits, 7, 67), -7., np.float32)
+        for traces in (False, True):
+            dest = out[:, 1:4] if traces else None
+            result = model.decode_pixels(
+                x, scales, bg, lowPassSigma=0, dotProductBackend='fused',
+                magnitudeThreshold=10, distanceThreshold=.85, decodeMask=mask,
+                accumulatePixelTraces=traces, _traceOutput=dest)
+            self.assertNotIn('scale_normalize_seconds', model.last_decode_timings)
+            np.testing.assert_array_equal(result[0], expected)
+            np.testing.assert_array_equal(result[1], norm)
+            np.testing.assert_array_equal(result[3], distance)
+            self.assertIs(result[2], dest)
+            if traces:
+                np.testing.assert_array_equal(dest, values / norm)
+                np.testing.assert_array_equal(out[:, 0], -7.)
+                np.testing.assert_array_equal(out[:, 4:], -7.)
+
+    @unittest.skipUnless(hasattr(decoding._sparse_decode, 'fused'), 'requires AVX-512 kernel')
+    def test_fused_ties_zero_and_tail(self):
+        for n in (2, 15, 16, 17, 63, 64, 65, 8193):
+            x = np.zeros((22, 1, n), np.float32)
+            x[:, 0, -1] = self.book[0]
+            ids, mag, traces, distance = self.model.decode_pixels(
+                x, lowPassSigma=0, dotProductBackend='fused',
+                magnitudeThreshold=1., distanceThreshold=0.)
+            self.assertEqual(ids[0, -1], 0)
+            self.assertEqual(distance[0, -1], 0.)
+            np.testing.assert_array_equal(mag[0, :-1], 1.)
+            np.testing.assert_array_equal(ids[0, :-1], -1)
+            np.testing.assert_array_equal(traces[:, 0, :-1], 0.)
+
+    @unittest.skipUnless(hasattr(decoding._sparse_decode, 'fused'), 'requires AVX-512 kernel')
+    def test_fused_invalid_plan_or_destination(self):
+        x = np.zeros((22, 7), np.float32)
+        args = [x, np.ones(22, 'f4'), np.zeros(22, 'f4'), self.model._sparse_plan.copy(),
+                np.empty(7, 'i4'), np.empty(7, 'f4'), np.empty(7, 'f4')]
+        for dest in (x[:, ::-1], x[:, :6], x.astype('f8')):
+            with self.assertRaises(ValueError):
+                decoding._sparse_decode.fused(*args, dest)
+        for bad in (-1, 22):
+            args[3][-1, 3] = bad
+            with self.assertRaises(ValueError):
+                decoding._sparse_decode.fused(*args, None)
+
+    def test_fused_other_weights_fall_back(self):
+        other = self.book.copy()
+        other[0] = 0
+        other[0, :3] = 1
+        model = decoding.PixelBasedDecoder(Codebook(other))
+        x = self.rng.random((22, 5, 33), dtype=np.float32)
+        ref = model.decode_pixels(x, lowPassSigma=0, dotProductBackend='blocked')
+        actual = model.decode_pixels(x, lowPassSigma=0, dotProductBackend='fused')
+        for a, b in zip(actual, ref):
+            np.testing.assert_array_equal(a, b)
 
     def test_unavailable_extension(self):
         images = self.rng.random((22, 7, 61), dtype=np.float32)

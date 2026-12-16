@@ -2,7 +2,6 @@ import hashlib
 import numpy as np
 import re
 import tifffile
-import zarr
 from typing import List
 
 from merlin.util import dataportal
@@ -393,6 +392,7 @@ class ZarrReader(Reader):
     def __init__(self, filename, verbose=False):
             super().__init__(filename, verbose)
 
+            import zarr
             self.zarr = zarr.open(filename, mode = 'r')
 
             # assume that the image data is stored in an array named "data"

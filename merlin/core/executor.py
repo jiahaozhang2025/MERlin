@@ -45,11 +45,12 @@ class LocalExecutor(Executor):
 
     def run(self, task: analysistask.AnalysisTask, index: int=None,
             rerunCompleted: bool=False) -> None:
-        if task.is_complete() and not rerunCompleted:
-            return
-
         if index is not None:
+            # A retry may contain both finished and pending fragments. A
+            # task-wide check can rerun finished work or hide a missing field.
+            if not rerunCompleted and task.is_complete(index):
+                return
             task.run(index)
-        else:
+        elif rerunCompleted or not task.is_complete():
             task.run()
 

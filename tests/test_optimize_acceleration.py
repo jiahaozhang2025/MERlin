@@ -225,7 +225,109 @@ class OptimizeAccelerationTest(unittest.TestCase):
                                   ('open', 3), ('use', 3), ('close', 3),
                                   ('open', 2), ('close', 2)])
         self.assertIsNone(task._raw_reader)
+        self.assertIsNone(task._batch_cache)
+        self.assertIsNone(task._reference_cache)
         task.parameters['optimize_read_threads'] = 0
         with mock.patch.object(stripdecode, 'prepare_plane') as plain:
             task._prepare_plane(None, 4, 0, None)
             plain.assert_called_once_with(None, 4, 0, None)
+
+
+class ReferencePlaneCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.task = SimpleNamespace(_highPassSigma=1, _lowPassSigma=1,
+                                    _highPassClip=True, _clipStage='lowpass')
+        self.pair = (3, 0)
+        self.crop = (2, 38, 3, 20)
+        self.size = 36 * 17 * 4
+        rng = np.random.default_rng(28)
+        self.plane = stripdecode.RegisteredPlane([
+            stripdecode._Translation(rng.integers(0, 256, (40, 23), dtype=np.uint16),
+                                     transform.SimilarityTransform())
+            for _ in range(2)])
+
+    def bands(self, cache, pair=None):
+        return cache.bands(pair or self.pair, self.task, self.plane, [1], self.crop, 16)
+
+    def test_loop_parameter_is_optional_bounded_and_local(self):
+        loop = optimize.OptimizeLoop(None, {})
+        self.assertNotIn('reference_cache_mib', loop.parameters)
+        for params in [dict(reference_cache_mib=x) for x in (-1, 0.5, True)] + [
+                dict(reference_cache_mib=1, num_workers=2),
+                dict(reference_cache_mib=1, iteration_task='OptimizeIterationFOV'),
+                dict(per_iteration={'reference_cache_mib': [1] * 10})]:
+            with self.assertRaises(ValueError):
+                optimize.OptimizeLoop(None, params)
+        cached = optimize.OptimizeLoop(None, dict(reference_cache_mib=400))
+        self.assertEqual(cached.get_estimated_memory(), loop.get_estimated_memory() + 400)
+        self.assertNotIn('reference_cache_mib', cached._iterationParameters[0])
+
+    def test_reuse_precedes_mutating_decoder_and_preserves_changed_color(self):
+        cache = stripdecode.ReferencePlaneCache(self.size, [[self.pair]] * 3)
+
+        def match(data, rows):
+            data -= 7
+            return (data,)
+
+        def decode(**kwargs):
+            result, _ = stripdecode.decode_plane(
+                self.task, *self.pair, None, self.crop, 16, match, prepared=self.plane, **kwargs)
+            return result[0]
+
+        for i in range(3):
+            cache.start_round(i)
+            self.plane.plans[0].image[16:20, 5:8] += 123
+            expected = decode()
+            with self.bands(cache) as (src, dst):
+                self.assertEqual(list(src), [1] if i else [])
+                self.assertEqual(list(dst), [] if i else [1])
+                with mock.patch.object(stripdecode, '_filter_strip',
+                                       wraps=stripdecode._filter_strip) as filtered:
+                    actual = decode(filtered_in=src, filtered_out=dst)
+                    self.assertEqual(filtered.call_count, 3 if i else 6)
+            np.testing.assert_array_equal(actual.view('u4'), expected.view('u4'))
+        self.assertFalse(cache._entries)
+
+    def test_cache_miss_after_source_shift_filter_or_crop_changes(self):
+        cache = stripdecode.ReferencePlaneCache(self.size, [[self.pair]] * 5)
+        for i in range(5):
+            cache.start_round(i)
+            if i == 1:
+                self.plane.plans[1].image[3, 8] += 1
+            if i == 2:
+                self.plane.plans[1].shift = (1., 0.)
+            if i == 3:
+                self.task._lowPassSigma = 0
+            if i == 4:
+                self.crop = (1, 37, 3, 20)
+            with self.bands(cache) as (src, dst):
+                self.assertFalse(src)
+                if i < 4:
+                    dst[1].fill(11)
+                else:
+                    self.assertFalse(dst)
+
+    def test_nearest_use_bypass_budget_and_incomplete_write(self):
+        a, b, c = self.pair, (3, 1), (4, 0)
+        draws = [[a, a, b, c], [b, a, c]]
+        small = stripdecode.ReferencePlaneCache(self.size - 1, draws)
+        small.start_round(0)
+        with self.bands(small) as buffers:
+            self.assertEqual(buffers, ({}, {}))
+        cache = stripdecode.ReferencePlaneCache(self.size, draws)
+        cache.start_round(0)
+        with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+            with self.bands(cache) as (_, dst):
+                dst[1][0] = 3
+                raise RuntimeError('incomplete')
+        self.assertFalse(cache._entries)
+        for pair in (a, b):
+            with self.bands(cache, pair) as (_, dst):
+                dst[1].fill(7)
+        with self.bands(cache, c) as buffers:
+            self.assertEqual(buffers, ({}, {}))
+        cache.start_round(1)
+        with self.bands(cache, b) as (src, dst):
+            self.assertTrue(np.all(src[1] == 7))
+            self.assertFalse(dst)
+        self.assertFalse(cache._entries)

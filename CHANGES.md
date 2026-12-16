@@ -43,7 +43,12 @@ major change was made.
     Strip decoding writes optional per-bit traces into the final plane,
     avoiding an intermediate copy. Rebuild the native extension to use
     the new calibration kernel.
-  - `decode_chunk_size` defaults to 2,048 traces for `sparse` and 8,192 for
+  - Decode now accepts [experimental pixel scoring](docs/analysis/standard.md#experimental-pixel-scoring)
+    with `dot_product_backend` set to `fused`. It combines float32 calibration,
+    weight-four matching and distance calculation. The altered rounding can
+    change calls near a tie or cutoff. The default remains `sparse` on
+    compatible CPU analyses.
+  - `decode_chunk_size` defaults to 2,048 for `sparse` and `fused` and 8,192 for
     other backends. Explicit and saved chunk sizes are preserved.
   - `spot_extraction_backend` defaults to `grouped`. It reuses the pixels
     of each connected component for all measurements, including optional
@@ -103,8 +108,12 @@ major change was made.
   load with their defaults, so a fragment rerun uses the new region; an
   analysis that must match an older decode sets `all` and 0.
 
-### Registration (`merlin/analysis/depth.py`, `merlin/util/depth.py`, [depth-warp](https://github.com/jiahaozhang2025/depth-warp))
+### Registration (`merlin/analysis/warp.py`, `merlin/analysis/depth.py`, `merlin/util/depth.py`, [depth-warp](https://github.com/jiahaozhang2025/depth-warp))
 
+- Standard 2D `FiducialCorrelationWarp` now registers each distinct fiducial
+  file and frame once per FOV and reuses the reference Fourier transform.
+  Channels keep their original output order and individual metrics. Windowed
+  and 3D registration retain their existing behavior.
 - `FiducialDepthWarp3D` (replaces `FiducialCorrelationWarp3D`): Registers
   every round to the first in three dimensions, per FOV and fiducial stack, for
   gel-embedded thick samples whose drift changes with depth. Every channel the
@@ -175,6 +184,15 @@ major change was made.
   to stage one upcoming DAX plane during matching and calibration.
   Repeated draws within a round share work while retaining separate outputs
   and their original weight in the calibration.
+- Each OptimizeLoop worker loads the previous calibration and prepares
+  the decoder once per round. It computes adaptive margins once per field
+  in that batch. Optimize and Decode load the 2D registration table once
+  per strip-processed plane and reuse the sparse codebook plan across bands.
+- The optional cross-round cache for filtered reference channels stays
+  off by default (`reference_cache_mib` = 0). In the [single-worker
+  benchmark](DETAILED_WALKTHROUGH.md#optimize), an 800 MiB cache used
+  more CPU time and memory without improving elapsed time. All filtered
+  barcode records matched.
 - The optional `_spot_fit` extension samples and fits registered raw spot
   windows. Singular fits use the scalar reference calculation.
 - Fragment timing now includes chromatic measurements and diagnostic TIFFs.
@@ -242,9 +260,14 @@ Opt-in tasks; nothing changes unless an analysis lists them
   floating-point intensities and distances, including on existing tables.
 - `write_threshold_cache` on Decode saves a compressed four-column copy
   next to each barcode table. The standard analysis example enables it.
-  Other workflows default to off. With a valid cache, only Filter needs to
-  decompress full records during pooled thresholding and filtering.
-  Missing or stale caches fall back to the original barcode table.
+  Other workflows default to off. Missing or stale caches fall back to
+  the original barcode table.
+- Pooled `AdaptiveFilterBarcodes` can store a one-bit selection per
+  Decode row with `barcode_write_backend` set to `reference`. The default
+  remains a standalone table. The reference reader preserves row order,
+  labels and values, checks for missing or changed source files and
+  supports the usual MERlin barcode queries. See
+  [Filter05 options](docs/analysis/standard.md#save-only-the-rows-selected-by-filter05).
 - `AdaptiveFilterBarcodes` now filters standard pooled PyTables data in
   batches. It builds a DataFrame only for surviving rows, preserves
   duplicate row labels and builds the normal index on the output table.
@@ -361,6 +384,24 @@ Opt-in tasks; nothing changes unless an analysis lists them
   frozen copies of its inputs and code; only the validated acquisition profile is accepted.
 
 ## Minor changes
+
+### Python startup
+
+- The [standard workflow](docs/analysis/standard.md#reusing-a-worker-across-fields)
+  defaults to four fields per worker for FiducialCorrelationWarp,
+  DeconvolutionPreprocess, Decode and AdaptiveFilterBarcodes. Set
+  `fragment_batch_size` next to `analysis_name` to override the default.
+  Other task types keep their existing scheduling. Indexed retries
+  check each requested field for completion.
+- Standalone DeconvolutionPreprocess jobs now cover only fields that
+  write histograms or example images. When neither is requested, the
+  workflow passes registration and hot-pixel dependencies through to
+  consumers. Optimize and Decode still process images on demand.
+- Tasks now load several libraries only when their features run. For
+  example, barcode filtering can read decoded tables without importing
+  PyTorch, and DAX readers can open images without importing Zarr.
+  The pixel decoder still checks for PyTorch before selecting a backend.
+  Each Python process reuses its imported modules across fragments.
 
 ### Decode (`merlin/analysis/decode.py`, `merlin/util/decoding.py`)
 

@@ -4,14 +4,12 @@ import os
 import json
 import sys
 import time
-import requests
 from typing import TextIO
 from typing import Dict
 
 import merlin as m
 from merlin.core import dataset
 from merlin.core import executor
-from merlin.util import snakewriter
 
 
 def build_parser():
@@ -49,15 +47,9 @@ def build_parser():
     parser.add_argument(
         '-i', '--fragment-index', type=str,
         help='fragment(s) of the analysis task to execute. A bare integer '
-             'runs one fragment, exactly as before, and is the default '
-             'behaviour. A range "A-B" (inclusive) or a list "A,B,C" runs '
-             'several fragments in THIS process, which matters because '
-             '`import merlin.analysis.optimize` alone costs ~30 s -- a task '
-             'fragmented 30 ways over 10 iterations pays that 300 times. '
-             'Each fragment still goes through the normal '
-             'already-complete / already-running checks, so batching changes '
-             'only how many interpreter startups are paid, never what is '
-             'computed.')
+             'runs one fragment. A range "A-B" (inclusive) or a list '
+             '"A,B,C" runs the requested fragments sequentially in one '
+             'process, skipping those with completion markers.')
     parser.add_argument('-e', '--data-home',
                         help='the data home directory')
     parser.add_argument('-s', '--analysis-home',
@@ -78,7 +70,7 @@ def _parse_fragment_index(value):
 
     None -> [None], which means "all fragments" to AnalysisTask.run and is the
     pre-existing behaviour for an omitted -i. A bare integer -> a single
-    fragment, also unchanged: batching is opt-in and off by default.
+    fragment. The workflow generator selects batches for scheduled jobs.
     """
     if value is None:
         return [None]
@@ -206,6 +198,8 @@ def merlin():
 
 def generate_analysis_tasks_and_snakefile(dataSet: dataset.MERFISHDataSet,
                                           parametersFile: TextIO) -> str:
+    from merlin.util import snakewriter
+
     print('Generating analysis tasks from %s' % parametersFile.name)
     analysisParameters = json.load(parametersFile)
     snakeGenerator = snakewriter.SnakefileGenerator(
@@ -231,6 +225,7 @@ def run_with_snakemake(
                         **snakemakeParameters)
 
     if False:
+        import requests
         reportTime = int(time.time())
         try:
             with open(snakefilePath + '.stats', 'r') as f:

@@ -59,6 +59,35 @@ transferring these settings to a different experiment.
 
 ## Resource and output choices
 
+### Reusing a worker across fields
+
+RigidWarp, Preprocess, Decode and Filter05 default to four fields per
+Python process. The example shows `"fragment_batch_size": 4` next to
+each task's `analysis_name`. Set it to 1 for one job per field or to
+retain the original wildcard rule names. This scheduling option stays
+out of saved scientific parameters. Regenerate the workflow after
+changing it. Optimize and Threshold keep their existing scheduling.
+
+For 12 fields, RigidWarp, Decode and Filter05 each have three field
+jobs. Snakemake can schedule these groups in parallel. Names such as
+`Decode_batch_0` and `Decode_batch_4` identify the first field in each
+group. Allow enough job time for all fields in a group.
+
+Preprocess remains available to Optimize and Decode for on-demand image
+processing. With `save_pixel_histogram` disabled, only the selected QC
+fields get standalone work. The default three QC fields share one job
+and retain their original field numbers. If `write_preprocessed_images`
+is also disabled, there is no Preprocess job or completion rule. Its
+consumers wait directly for the warp and any hot-pixel correction.
+Enabling histograms schedules all fields.
+
+With a separate cluster launcher, `python -m merlin -t Decode -i 0-3 sample_name`
+runs fields 0 through 3 sequentially. A comma-separated selection such as
+`-i 4,5,9` runs only those fields. An indexed CLI retry skips completed
+fields whose markers remain on disk.
+
+### Worker resources
+
 The example starts with one Optimize worker and one z plane at a time
 in Decode. Increase `num_workers` on the `Optimize` task after measuring the
 memory needed by one worker. Iterations depend on one another, so the
@@ -73,6 +102,13 @@ To reproduce the previous execution
 path, set `"optimize_backend": "legacy"` in the Optimize parameters.
 Full-plane fallbacks and larger acquisitions can exceed 4 GiB per worker.
 
+Each worker automatically reuses the previous calibration and decoder
+within a round. Leave `reference_cache_mib` at its default of 0 for this
+workflow. In the [single-worker benchmark](../../DETAILED_WALKTHROUGH.md#optimize),
+storing and checking filtered reference channels across rounds cost more
+time than the cache hits saved. One 3000 × 3000 crop with 11 reference
+channels needs about 378 MiB in addition to normal processing memory.
+
 Optimize uses synchronous reads by default. On slow local DAX storage,
 try `"optimize_read_threads": 4` in the Optimize parameters. Each worker
 can then load one upcoming plane while processing the current one.
@@ -84,6 +120,20 @@ select compatible strip processing and DAX read-ahead automatically.
 The example keeps sampled diagnostic images for preprocessing, decoding
 and filtering. It skips intermediate Optimize TIFFs and starts each
 Decode fragment fresh.
+
+### Experimental pixel scoring
+
+For an untiled CPU Decode with four on-bits per codeword, set
+`"dot_product_backend": "fused"` in **Decode** to rank each pixel's
+calibrated channel sums before dividing the winner by the trace length.
+The [fused scorer](../../DETAILED_WALKTHROUGH.md#experimental-pixel-scoring)
+uses float32 calibration and can change which calls pass filtering.
+Keep the default `sparse` for reproducibility with previous runs.
+
+Rebuild the native extension to use this option on an AVX-512 CPU.
+Unsupported configurations fall back to the existing decoding paths.
+Use a new Decode output and rerun Threshold and Filter05. The option
+leaves Optimize, spatial processing and the trace output setting unchanged.
 
 ### Optional single-pass warp
 
@@ -232,3 +282,32 @@ its row index, and the sampled TIFFs use the same surviving labels.
 For a comparison with the previous whole-field filter, set
 `"filter_backend": "legacy"` in the Filter05 parameters. This setting is
 independent of `threshold_backend` on Threshold.
+
+### Save only the rows selected by Filter05
+
+By default, Filter05 writes a standalone HDF5 table. If you keep the
+original Decode files and want smaller filter outputs, add
+`"barcode_write_backend": "reference"` to the **Filter05** parameters
+in a new analysis or a new filter task.
+
+Open the results through MERlin. The same calls work for copied tables.
+
+```python
+db = ds.load_analysis_task("Filter05").get_barcode_database()
+calls = db.get_barcodes(fov=0, columnList=["barcode_id", "x", "y", "z"])
+```
+
+Each `barcode_data_<fov>.bits` file stores one bit per Decode row and
+a small header. It depends on the original Decode table for every field.
+Keep copied output for standalone exports, direct HDF5 access, repeated
+full reads, or runs where empty fields have no Decode table. Reading all
+columns reconstructs each selection from Decode and can cost most of the
+time saved during filtering.
+
+This option requires the standard pooled threshold on the same Decode
+task, `filter_backend` set to `auto` and z duplicate removal disabled.
+Keep `write_threshold_cache` enabled for fast selection on standard
+Decode tables with traces. Packed and compact tables can read the
+decision columns directly. After replacing Decode files, refit Threshold
+as needed and rerun the filter. See the
+[storage and timing details](../../DETAILED_WALKTHROUGH.md#reference-filter-output).

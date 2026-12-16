@@ -332,6 +332,16 @@ class ParallelAnalysisTask(AnalysisTask):
     def __init__(self, dataSet, parameters=None, analysisName=None):
         super().__init__(dataSet, parameters, analysisName)
 
+    default_fragment_batch_size = 1
+
+    def required_fragments(self):
+        """Ordered fragment indices that require standalone work.
+
+        Keep the original index space for CLI arguments and file names.
+        Tasks that produce output for only some fields can return a subset.
+        """
+        return range(self.fragment_count())
+
     def run(self, fragmentIndex: int=None, overwrite=True) -> None:
         """Run the specified index of this analysis task.
 
@@ -343,7 +353,7 @@ class ParallelAnalysisTask(AnalysisTask):
                 if all fragments should be run.
         """
         if fragmentIndex is None:
-            for i in range(self.fragment_count()):
+            for i in self.required_fragments():
                 self.run(i, overwrite)
         else:
             logger = self.dataSet.get_logger(self, fragmentIndex)
@@ -387,7 +397,7 @@ class ParallelAnalysisTask(AnalysisTask):
         indicating that this analysis has been started, or has completed.
         """
         if fragmentIndex is None:
-            for i in range(self.fragment_count()):
+            for i in self.required_fragments():
                 self._reset_analysis(i)
 
         else:
@@ -416,7 +426,7 @@ class ParallelAnalysisTask(AnalysisTask):
 
     def is_error(self, fragmentIndex=None):
         if fragmentIndex is None:
-            for i in range(self.fragment_count()):
+            for i in self.required_fragments():
                 if self.is_error(i):
                     return True 
 
@@ -427,24 +437,18 @@ class ParallelAnalysisTask(AnalysisTask):
 
     def is_complete(self, fragmentIndex=None):
         if fragmentIndex is None:
-            missingCount = []
             if self.dataSet.check_analysis_done(self):
                 return True
-            else:
-                for i in range(self.fragment_count()):
-                    if not self.is_complete(i):
-                        missingCount.append(i)
-                if len(missingCount) > 0:
-                    return False
-                else:
-                    self.dataSet.record_analysis_complete(self)
-                    return True
+            if not all(self.is_complete(i) for i in self.required_fragments()):
+                return False
+            self.dataSet.record_analysis_complete(self)
+            return True
         else:
             return self.dataSet.check_analysis_done(self, fragmentIndex)
 
     def is_started(self, fragmentIndex=None):
         if fragmentIndex is None:
-            for i in range(self.fragment_count()):
+            for i in self.required_fragments():
                 if self.is_started(i):
                     return True 
 

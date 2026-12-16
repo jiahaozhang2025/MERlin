@@ -44,6 +44,7 @@ import logging
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -492,6 +493,49 @@ class CropRegionTests(unittest.TestCase):
         task = optimize_task(make_dataset(directory.name), library, **extra)
         run_all(task)
         return task
+
+    def test_round_inputs_loaded_once_and_saved_for_each_fragment(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            ds = make_dataset(root)
+            previous = mock.Mock()
+            previous.get_scale_factors.return_value = np.array([1., 1., 1., 1.])
+            previous.get_backgrounds.return_value = np.zeros(4)
+            previous._get_chromatic_transformations.return_value = {
+                '650': {'750': transform.SimilarityTransform()}}
+            task = optimize_task(ds, previous_iteration='Previous')
+            plain = optimize_task(ds, name='Plain', previous_iteration='Previous')
+            load = ds.load_analysis_task
+
+            def resolve(name):
+                return previous if name == 'Previous' else load(name)
+
+            with mock.patch.object(ds, 'load_analysis_task', side_effect=resolve) as opened:
+                with mock.patch.object(decoding, 'PixelBasedDecoder',
+                                       wraps=decoding.PixelBasedDecoder) as decoder:
+                    task._run_fragment_batch([[0], [1], [2]])
+                decoder.assert_called_once()
+                self.assertEqual(opened.call_args_list.count(mock.call('Previous')), 1)
+                self.assertEqual(opened.call_args_list.count(mock.call('PreA')), 1)
+                self.assertEqual(opened.call_args_list.count(mock.call('Warp')), 2)
+                previous.get_scale_factors.assert_called_once()
+                previous.get_backgrounds.assert_called_once()
+                previous._get_chromatic_transformations.assert_called_once()
+                run_all(plain)
+                for j in range(3):
+                    reference = fragment_arrays(plain, j)
+                    for name, a in fragment_arrays(task, j).items():
+                        np.testing.assert_array_equal(a, reference[name])
+                    for name in ('select_frame', 'previous_scale_factors', 'previous_backgrounds'):
+                        np.testing.assert_array_equal(*[
+                            ds.load_numpy_analysis_result(name, t.analysisName, resultIndex=j)
+                            for t in (task, plain)])
+                    pd.testing.assert_frame_equal(*[
+                        t.get_barcode_database().get_barcodes(j) for t in (task, plain)],
+                        check_exact=True)
+                previous.get_scale_factors.return_value = np.full(4, 2.)
+                task._run_fragment_batch([[2]])
+                np.testing.assert_array_equal(ds.load_numpy_analysis_result(
+                    'previous_scale_factors', task.analysisName, resultIndex=2), np.full(4, 2.))
 
     def test_stored_barcodes_are_decodes(self):
         # exactly what an image-space Decode of that fov and plane emits

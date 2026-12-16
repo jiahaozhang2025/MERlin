@@ -1,8 +1,6 @@
 from typing import Tuple
-from sklearn.neighbors import NearestNeighbors
 from skimage import transform
 import numpy as np
-from scipy import signal
 
 
 def extract_control_points(
@@ -23,6 +21,8 @@ def extract_control_points(
     """
     if len(referencePoints) < 10 or len(movingPoints) < 10:
         return np.zeros((0, 2)), np.zeros((0, 2))
+
+    from sklearn.neighbors import NearestNeighbors
 
     edges = np.arange(-200, 200, gridSpacing)
 
@@ -107,6 +107,7 @@ def radial_center(imageIn) -> Tuple[float, float]:
     dIdv = imageIn[0:Ny - 1, 0:Nx - 1] - imageIn[1:Ny, 1:Nx];
 
     h = np.ones((3, 3)) / 9
+    from scipy import signal
     fdu = signal.convolve2d(dIdu, h, 'same')
     fdv = signal.convolve2d(dIdv, h, 'same')
     dImag2 = np.multiply(fdu, fdu) + np.multiply(fdv, fdv)

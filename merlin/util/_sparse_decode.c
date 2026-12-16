@@ -130,6 +130,69 @@ static WIDE void match(const float *traces, const int32_t *plan, int codes,
     }
 }
 
+/* Experimental float32 path. Reuse the calibrated signals for both the
+   squared norm and exhaustive scoring. Each vector tracks its first winner
+   in codebook order. The common denominator is applied only to that winner.
+   Optional per-bit output is normalized directly into the final plane. */
+static WIDE void fused(const float *image, const float *inverse, const float *bg,
+                       const int32_t *plan, int codes, size_t bits, size_t n,
+                       int32_t *ids, float *norms, float *distances,
+                       float *traces, size_t stride) {
+    __m512 values[MAX_BITS][LANES / 16];
+    const __m512 zero = _mm512_setzero_ps();
+    for (size_t pos = 0; pos < n; pos += LANES) {
+        __mmask16 valid[LANES / 16];
+        __m512 sum[LANES / 16], best[LANES / 16];
+        __m512i winner[LANES / 16];
+        for (int k = 0; k < LANES / 16; k++) {
+            size_t start = pos + 16 * k;
+            valid[k] = start >= n ? 0 : n - start >= 16 ? 0xffff : (1u << (n - start)) - 1;
+            sum[k] = zero;
+            best[k] = _mm512_set1_ps(-INFINITY);
+            winner[k] = _mm512_setzero_si512();
+        }
+        for (size_t b = 0; b < bits; b++) {
+            const float *src = image + b * n + pos;
+            __m512 offset = _mm512_set1_ps(bg[b]), scale = _mm512_set1_ps(inverse[b]);
+            #pragma GCC unroll 4
+            for (int k = 0; k < LANES / 16; k++) {
+                __m512 x = valid[k] ? _mm512_maskz_loadu_ps(valid[k], src + 16 * k) : zero;
+                x = _mm512_mul_ps(_mm512_sub_ps(x, offset), scale);
+                sum[k] = _mm512_fmadd_ps(x, x, sum[k]);
+                values[b][k] = x;
+            }
+        }
+        for (int c = 0; c < codes; c++) {
+            const int32_t *p = plan + (size_t)4 * c;
+            __m512i index = _mm512_set1_epi32(c);
+            #pragma GCC unroll 4
+            for (int k = 0; k < LANES / 16; k++) {
+                __m512 a = _mm512_add_ps(values[p[0]][k], values[p[1]][k]);
+                __m512 b = _mm512_add_ps(values[p[2]][k], values[p[3]][k]);
+                __m512 score = _mm512_add_ps(a, b);
+                __mmask16 better = _mm512_cmp_ps_mask(score, best[k], _CMP_GT_OQ);
+                winner[k] = _mm512_mask_mov_epi32(winner[k], better, index);
+                best[k] = _mm512_max_ps(best[k], score);
+            }
+        }
+        for (int k = 0; k < LANES / 16 && valid[k]; k++) {
+            size_t start = pos + 16 * k;
+            __m512 mag = _mm512_sqrt_ps(sum[k]);
+            mag = _mm512_mask_mov_ps(mag, _mm512_cmp_ps_mask(mag, zero, _CMP_EQ_OQ),
+                                     _mm512_set1_ps(1.0f));
+            __m512 d2 = _mm512_sub_ps(_mm512_set1_ps(2.0f), _mm512_div_ps(best[k], mag));
+            _mm512_mask_storeu_epi32(ids + start, valid[k], winner[k]);
+            _mm512_mask_storeu_ps(norms + start, valid[k], mag);
+            _mm512_mask_storeu_ps(distances + start, valid[k], _mm512_sqrt_ps(_mm512_max_ps(zero, d2)));
+            if (traces) {
+                for (size_t b = 0; b < bits; b++)
+                    _mm512_mask_storeu_ps(traces + b * stride + start, valid[k],
+                                          _mm512_div_ps(values[b][k], mag));
+            }
+        }
+    }
+}
+
 static int buffer(PyObject *obj, Py_buffer *v, const char *format, int ndim, int write) {
     int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | (write ? PyBUF_WRITABLE : 0);
     if (PyObject_GetBuffer(obj, v, flags) < 0)
@@ -172,6 +235,71 @@ done:
     return result;
 }
 
+static int32_t *copy_plan(const Py_buffer *plan, Py_ssize_t bits) {
+    /* Own the validated indices while the GIL is released. */
+    int32_t *copy = PyMem_Malloc(plan->len);
+    if (!copy) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    memcpy(copy, plan->buf, plan->len);
+    for (Py_ssize_t i = 0; i < plan->len / 4; i++) {
+        if (copy[i] < 0 || copy[i] >= bits) {
+            PyMem_Free(copy);
+            PyErr_SetString(PyExc_ValueError, "Codeword bit outside trace");
+            return NULL;
+        }
+    }
+    return copy;
+}
+
+static PyObject *py_fused(PyObject *self, PyObject *args) {
+    PyObject *image, *inv, *bg, *plan, *ids, *mag, *dist, *traces, *result = NULL;
+    Py_buffer v[8] = {{0}};
+    if (!PyArg_ParseTuple(args, "OOOOOOOO", &image, &inv, &bg, &plan,
+                           &ids, &mag, &dist, &traces))
+        return NULL;
+    if (!buffer(image, &v[0], "f", 2, 0) || !buffer(inv, &v[1], "f", 1, 0) ||
+        !buffer(bg, &v[2], "f", 1, 0) || !buffer(plan, &v[3], "i", 2, 0) ||
+        !buffer(ids, &v[4], "i", 1, 1) || !buffer(mag, &v[5], "f", 1, 1) ||
+        !buffer(dist, &v[6], "f", 1, 1))
+        goto done;
+    Py_ssize_t bits = v[0].shape[0], n = v[0].shape[1], codes = v[3].shape[0];
+    if (bits < 4 || bits > MAX_BITS || n < 1 || codes < 1 || codes > INT32_MAX ||
+        v[1].shape[0] != bits || v[2].shape[0] != bits || v[3].shape[1] != 4 ||
+        v[4].shape[0] != n || v[5].shape[0] != n || v[6].shape[0] != n) {
+        PyErr_SetString(PyExc_ValueError, "Incompatible fused decoder dimensions");
+        goto done;
+    }
+    size_t stride = 0;
+    if (traces != Py_None) {
+        Py_buffer *t = &v[7];
+        if (PyObject_GetBuffer(traces, t, PyBUF_STRIDES | PyBUF_FORMAT | PyBUF_WRITABLE) < 0)
+            goto done;
+        if (t->ndim != 2 || strcmp(t->format, "f") || t->itemsize != 4 ||
+            t->shape[0] != bits || t->shape[1] != n || t->strides[1] != 4 ||
+            t->strides[0] < 4 * n || t->strides[0] % 4 || (uintptr_t)t->buf % 4) {
+            PyErr_SetString(PyExc_ValueError, "Invalid fused trace destination");
+            goto done;
+        }
+        stride = t->strides[0] / 4;
+    }
+    int32_t *copy = copy_plan(&v[3], bits);
+    if (!copy)
+        goto done;
+    Py_BEGIN_ALLOW_THREADS
+    fused(v[0].buf, v[1].buf, v[2].buf, copy, (int)codes, bits, n,
+          v[4].buf, v[5].buf, v[6].buf, v[7].buf, stride);
+    Py_END_ALLOW_THREADS
+    PyMem_Free(copy);
+    Py_INCREF(Py_None);
+    result = Py_None;
+done:
+    for (int i = 0; i < 8; i++)
+        PyBuffer_Release(&v[i]);
+    return result;
+}
+
 static PyObject *py_match(PyObject *self, PyObject *args) {
     PyObject *traces, *plan, *ids, *scores, *result = NULL;
     Py_buffer v[4] = {{0}};
@@ -186,20 +314,9 @@ static PyObject *py_match(PyObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Incompatible sparse decoder dimensions");
         goto done;
     }
-    /* Own the validated indices while the GIL is released. */
-    int32_t *copy = PyMem_Malloc(v[1].len);
-    if (!copy) {
-        PyErr_NoMemory();
+    int32_t *copy = copy_plan(&v[1], bits);
+    if (!copy)
         goto done;
-    }
-    memcpy(copy, v[1].buf, v[1].len);
-    for (Py_ssize_t i = 0; i < 4 * codes; i++) {
-        if (copy[i] < 0 || copy[i] >= bits) {
-            PyMem_Free(copy);
-            PyErr_SetString(PyExc_ValueError, "Codeword bit outside trace");
-            goto done;
-        }
-    }
     Py_BEGIN_ALLOW_THREADS
     match(v[0].buf, copy, (int)codes, bits, n, v[2].buf, v[3].buf);
     Py_END_ALLOW_THREADS
@@ -213,6 +330,7 @@ done:
 }
 
 static PyMethodDef methods[] = {
+    {"fused", py_fused, METH_VARARGS, "Experimental float32 weight-four pixel scoring."},
     {"normalize", py_normalize, METH_VARARGS, "Calibrate and normalize a contiguous pixel range."},
     {"match", py_match, METH_VARARGS, "Return the best weight-four dot product and index."},
     {NULL, NULL, 0, NULL}

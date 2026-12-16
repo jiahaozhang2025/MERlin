@@ -11,12 +11,10 @@ import os
 import pickle
 from skimage import registration
 from skimage import transform
-from skimage import registration
 from skimage import morphology
 import cv2
 
 from merlin.core import analysistask
-from merlin.util import registration as merlin_registration
 from merlin.util import aberration
 
 
@@ -297,6 +295,8 @@ class FiducialCorrelationWarp(Warp):
     intercept forced through zero.
     """
 
+    default_fragment_batch_size = 4
+
     def __init__(self, dataSet, parameters=None, analysisName=None):
         super().__init__(dataSet, parameters, analysisName)
 
@@ -399,16 +399,55 @@ class FiducialCorrelationWarp(Warp):
 
         return high_passed_img
 
+    def _register_fiducial_frames(self, fov, dataChannels):
+        """Register each distinct 2D fiducial frame once within this FOV."""
+        from scipy.fft import fftn
+
+        org = self.dataSet.get_data_organization()
+
+        def frame_key(ch):
+            # Same file can hold several fiducial planes. Use the same
+            # identity as MERFISHDataSet.get_fiducial_image.
+            return (org.get_fiducial_filename(ch, fov),
+                    org.get_fiducial_frame_index(ch))
+
+        def spectrum(ch):
+            return fftn(self._filter(self.dataSet.get_fiducial_image(ch, fov)))
+
+        ref_key = frame_key(0)
+        fixed = spectrum(0)
+        by_frame = {}
+        results = []
+        for ch in dataChannels:
+            key = frame_key(ch)
+            if key not in by_frame:
+                moving = fixed if key == ref_key else spectrum(ch)
+                by_frame[key] = registration.phase_cross_correlation(
+                    fixed, moving, space='fourier', upsample_factor=100)
+                # Keep only the small result, not an FFT per frame.
+                del moving
+            results.append(by_frame[key])
+        return results
+
     def _find_2D_offsets(self, fov: int):
         """The per-round xy offset from the 2D coverglass fiducial frame.
 
         Returns (y, x) shifts, i.e. what has to be added to the moving image to
         bring it onto the reference.
         """
-        fixedImage = self._filter(self.dataSet.get_fiducial_image(0, fov))
         dataChannels = list(
             self.dataSet.get_data_organization().get_data_channels())
         window = self.parameters.get('search_window_px')
+        # Window centers can differ even for channels sharing a frame.
+        if not window and not self.parameters['register_3d']:
+            results = self._register_fiducial_frames(fov, dataChannels)
+            self._windowInfo = [
+                {'global_shift_y': float(shift[0]),
+                 'global_shift_x': float(shift[1]), 'windowed': False}
+                for shift, _, _ in results]
+            return dataChannels, results
+
+        fixedImage = self._filter(self.dataSet.get_fiducial_image(0, fov))
         centers = self._window_centers() if window else None
         results, self._windowInfo = [], []
         for ch in dataChannels:
@@ -420,7 +459,8 @@ class FiducialCorrelationWarp(Warp):
             if window and ch in centers:
                 center = centers[ch]
                 if np.max(np.abs(np.asarray(result[0]) - center)) > window:
-                    result = merlin_registration.windowed_phase_cross_correlation(
+                    from merlin.util.registration import windowed_phase_cross_correlation
+                    result = windowed_phase_cross_correlation(
                         fixedImage, moving, center, window, 100)
                     info['windowed'] = True
             results.append(result)

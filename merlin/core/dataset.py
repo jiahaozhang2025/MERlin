@@ -3,22 +3,18 @@ import json
 import shutil
 import pandas
 import numpy as np
-import scipy as sp
 import tifffile
 import importlib
 import time
 import logging
 import pickle
 import datetime
-import networkx as nx
-from matplotlib import pyplot as plt
+from typing import TYPE_CHECKING
 from typing import List
 from typing import Tuple
 from typing import Union
 from typing import Dict
 from typing import Optional
-import h5py
-import tables
 import xmltodict
 
 from merlin.util import imagereader
@@ -27,6 +23,14 @@ from merlin.core import analysistask
 from merlin.data import dataorganization
 from merlin.data import codebook
 from merlin.util import dataportal
+
+
+# The dataset module is loaded by every CLI task, including status checks.
+if TYPE_CHECKING:
+    import h5py
+    import networkx as nx
+    import tables
+    from matplotlib.figure import Figure
 
 
 TaskOrName = Union[analysistask.AnalysisTask, str]
@@ -138,7 +142,7 @@ class DataSet(object):
         """
         return os.sep.join([self.analysisPath, 'snakemake'])
 
-    def save_figure(self, analysisTask: TaskOrName, figure: plt.Figure,
+    def save_figure(self, analysisTask: TaskOrName, figure: 'Figure',
                     figureName: str, subdirectory: str = 'figures') -> None:
         """Save the figure into the analysis results for this DataSet
 
@@ -294,7 +298,7 @@ class DataSet(object):
         return fileList
 
     def save_graph_as_pickle(
-            self, graph: nx.Graph, resultName: str,
+            self, graph: 'nx.Graph', resultName: str,
             analysisTask: TaskOrName = None, resultIndex: int = None,
             subdirectory: str = None):
         """ Save a networkx graph as a gpickle into the analysis results
@@ -432,7 +436,9 @@ class DataSet(object):
 
     def open_table(self, mode: str, resultName: str, analysisName: str,
                    resultIndex: int = None, subdirectory: str = None
-                   ) -> tables.file:
+                   ) -> 'tables.File':
+        import tables
+
         savePath = self._analysis_result_save_path(
             resultName, analysisName, resultIndex, subdirectory, '.h5')
         return tables.open_file(savePath, mode=mode)
@@ -460,7 +466,7 @@ class DataSet(object):
 
     def open_hdf5_file(self, mode: str, resultName: str,
                        analysisTask: TaskOrName = None, resultIndex: int = None,
-                       subdirectory: str = None) -> h5py.File:
+                       subdirectory: str = None) -> 'h5py.File':
         """Open an hdf5 file stored in this data set.
 
         Args:
@@ -488,6 +494,7 @@ class DataSet(object):
             raise FileNotFoundError(('Unable to open %s for reading since ' +
                                     'it does not exist.') % hPath)
 
+        import h5py
         return h5py.File(hPath, mode)
 
     def delete_hdf5_file(self, resultName: str, analysisTask: TaskOrName = None,
@@ -574,7 +581,8 @@ class DataSet(object):
             return np.load(savePath, allow_pickle=True)
         # enable sparse matrix loading
         elif fileExtension == '.npz':
-            return sp.sparse.load_npz(savePath)
+            from scipy.sparse import load_npz
+            return load_npz(savePath)
         else:
             raise Exception(f"unrecognized numpy file extension: {fileExtension}")
 
@@ -710,16 +718,19 @@ class DataSet(object):
         with open(saveName, 'w') as outFile:
             json.dump(analysisTask.get_parameters(), outFile, indent=4)
 
-    def load_analysis_task(self, analysisTaskName: str) \
-            -> analysistask.AnalysisTask:
+    def load_analysis_task_parameters(self, analysisTaskName: str) -> dict:
+        """Read saved parameters without constructing the task or reseeding its RNG."""
         loadName = os.sep.join([self.get_analysis_subdirectory(
             analysisTaskName, 'tasks', create=False), 'task.json'])
-
         with open(loadName, 'r') as inFile:
-            parameters = json.load(inFile)
-            analysisModule = importlib.import_module(parameters['module'])
-            analysisTask = getattr(analysisModule, parameters['class'])
-            return analysisTask(self, parameters, analysisTaskName)
+            return json.load(inFile)
+
+    def load_analysis_task(self, analysisTaskName: str) \
+            -> analysistask.AnalysisTask:
+        parameters = self.load_analysis_task_parameters(analysisTaskName)
+        analysisModule = importlib.import_module(parameters['module'])
+        analysisTask = getattr(analysisModule, parameters['class'])
+        return analysisTask(self, parameters, analysisTaskName)
             
     def delete_analysis(self, analysisTask: TaskOrName) -> None:
         """

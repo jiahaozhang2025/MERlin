@@ -15,6 +15,7 @@
       "task": "FiducialCorrelationWarp",
       "module": "merlin.analysis.warp",
       "analysis_name": "RigidWarp",
+      "fragment_batch_size": 4,
       "parameters": {
         "highpass_sigma": 3,
         "write_fiducial_images": false,
@@ -29,6 +30,7 @@
       "task": "DeconvolutionPreprocess",
       "module": "merlin.analysis.preprocess",
       "analysis_name": "Preprocess",
+      "fragment_batch_size": 4,
       "parameters": {
         "warp_task": "RigidWarp",
         "highpass_sigma": 3,
@@ -77,6 +79,7 @@
       "task": "Decode",
       "module": "merlin.analysis.decode",
       "analysis_name": "Decode",
+      "fragment_batch_size": 4,
       "parameters": {
         "preprocess_task": "Preprocess",
         "optimize_task": "Optimize",
@@ -121,6 +124,7 @@
       "task": "AdaptiveFilterBarcodes",
       "module": "merlin.analysis.filterbarcodes",
       "analysis_name": "Filter05",
+      "fragment_batch_size": 4,
       "parameters": {
         "decode_task": "Decode",
         "adaptive_task": "Threshold",

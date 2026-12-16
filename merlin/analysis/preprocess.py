@@ -16,7 +16,6 @@ from merlin.util import imagesample
 from merlin.data import codebook
 
 from skimage import transform
-from skimage import io
 
 class Preprocess(analysistask.ParallelAnalysisTask):
 
@@ -48,6 +47,8 @@ class Preprocess(analysistask.ParallelAnalysisTask):
             histogram, 'pixel_histogram', self.analysisName, fov, 'histograms')
 
 class DeconvolutionPreprocess(Preprocess):
+
+    default_fragment_batch_size = 4
 
     def __init__(self, dataSet, parameters=None, analysisName=None):
         super().__init__(dataSet, parameters, analysisName)
@@ -392,12 +393,21 @@ class DeconvolutionPreprocess(Preprocess):
             self._lowPassSigma,
             borderType=cv2.BORDER_REPLICATE).astype(np.float32)
 
+    def _writes_example(self, fragmentIndex):
+        return (self.parameters['write_preprocessed_images'] and
+                fragmentIndex in self.parameters['write_preprocessed_fovs'])
+
+    def required_fragments(self):
+        # Optimize and Decode request their pixels on demand. Only histograms
+        # and example images require separate jobs and completion markers.
+        fields = super().required_fragments()
+        if self.parameters['save_pixel_histogram']:
+            return fields
+        return [i for i in fields if self._writes_example(i)]
+
     def _run_analysis(self, fragmentIndex):
-        # Nothing is kept from preprocessing except the pixel histograms and the
-        # example images, so a fov that needs neither is a no-op.
         saveHistogram = self.parameters['save_pixel_histogram']
-        writeImages = (self.parameters['write_preprocessed_images'] and
-                       fragmentIndex in self.parameters['write_preprocessed_fovs'])
+        writeImages = self._writes_example(fragmentIndex)
         if not (saveHistogram or writeImages):
             return
 
@@ -838,6 +848,7 @@ class DeconvolutionPreprocessDW(Preprocess):
         
         # calculate pixel histogram?
         if self.parameters['save_pixel_histogram']:
+            from skimage import io
 
             # see note in params about histogram bin max
             # annoying to calculate this for float32 images

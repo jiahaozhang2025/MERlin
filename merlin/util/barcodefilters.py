@@ -1,6 +1,5 @@
 import numpy as np
 from scipy.spatial import cKDTree
-import networkx as nx
 import pandas as pd
 from typing import List
 
@@ -72,6 +71,7 @@ def remove_zplane_duplicates_single_barcodeid(barcodes: pd.DataFrame,
                       'remove_zplane_duplicates_all_barcodeids to handle ' +\
                       'dataframes containing multiple barcode ids'
         raise ValueError(errorString)
+    import networkx as nx
     graph = nx.Graph()
     zPos = sorted(allZPos)
     graph.add_nodes_from(barcodes.index.values.tolist())

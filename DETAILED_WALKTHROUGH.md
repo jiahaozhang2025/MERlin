@@ -19,7 +19,7 @@ analysis parameters take precedence. No raw image conversion is needed.
 | `single_pass_warp` | `false` | Keep both interpolations. [Enabling one pass](#single-pass-warp) can change filtered barcode calls. |
 | `decode_read_threads` | `4` | Read ahead for sequential strips with local DAX files. |
 | `dot_product_backend` | `"sparse"` for untiled CPU dot products | Other metrics, tiled tasks and GPU requests default to `"torch"`. |
-| `decode_chunk_size` | `2048` for sparse, `8192` otherwise | Limits the similarity matrix in the fallback and controls the single-trace rounding check. |
+| `decode_chunk_size` | `2048` for sparse or fused, `8192` otherwise | Limits the similarity matrix in the fallback and controls the single-trace rounding check. |
 | `spot_extraction_backend` | `"grouped"` | Reuse component membership for spot measurements when supported. |
 | `barcode_write_backend` | `"batched"` | Pack numeric HDF5 rows in bounded batches. |
 
@@ -103,6 +103,59 @@ trace, because matrix-vector reduction can round differently. Keep
 `decode_chunk_size` at the value used for the reference run. The sparse
 path scores masked pixels before excluding them, so highly restrictive
 masks can favor blocked decoding.
+
+### Experimental pixel scoring
+
+Set `"dot_product_backend": "fused"` on Decode to opt in. The default
+`sparse` scorer and Optimize calibration remain unchanged. Both scorers
+test every codeword. A unit-length codeword with four on-bits has a
+coefficient of 0.5 at each of those positions. If their calibrated
+intensities sum to S and the length of the full pixel trace is L, its
+similarity is S/(2L). The denominator is common to every candidate, so
+the largest S wins. The winner's distance is sqrt(max(0, 2 - S/L)).
+All channels still contribute to L. Zero norms use a safe divisor of one.
+
+The native kernel processes 64 adjacent pixels at a time. Four independent
+vectors each track 16 winners in codebook order, keeping the first row on
+ties. It uses the loaded codebook and needs no dataset-specific compilation.
+It applies float32 backgrounds and reciprocal scales, accumulates squared
+signals with fused multiply-add and adds the four selected channels in
+pairs. The resulting rounding can change labels and threshold decisions.
+When per-bit traces are requested it also normalizes every channel into
+the output plane. Without traces it skips those divisions and stores.
+
+Use the same CPU, codebook and image requirements as the sparse kernel.
+Rebuild the optional extension after updating. If the fused path is
+unavailable the decoder can use sparse or blocked matching. Use fresh
+Decode, Threshold and Filter05 outputs when switching scorers.
+
+**Fused scoring benchmark.** Two paired passes per field reversed the
+method order, with seven z planes, one CPU and 4 GiB per worker.
+Times below are means in seconds per field. Pixel time is included
+in Decode time. Each complete field includes loading, registration
+application, preprocessing, scoring, spot extraction and output.
+Worker startup, fitting calibration, Threshold and Filter05 are outside
+these timers. The earlier single-pass warp option stayed off.
+
+| Input | Pixel sparse | Pixel fused | Decode sparse | Decode fused | Decode time saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0528 LOW, 12 fields with traces | 4.84 | 3.72 | 20.37 | 19.32 | 5.1% |
+| 0521, 8 fields without traces | 3.80 | 2.55 | 14.18 | 12.83 | 9.5% |
+
+Each scorer used its own pooled threshold refit at the 5% target.
+One-to-one matches required the same field, plane and barcode within
+one pixel. On 0528 both runs retained 4,865,446 calls. Two were unique
+to each scorer. On 0521 the sparse run retained 2,618,939 calls, of
+which the fused run retained 2,618,938 with no additions. Eleven matched
+spots across the two datasets changed their centroids and areas, with
+a maximum shift of 0.293 pixels. Many stored distances and intensities
+differ in their low bits. Keep sparse scoring for exact reproducibility.
+
+With thresholds fitted on the opposite half of each acquisition, both
+scorers gave a misidentification estimate of 5.618% on 0528 and 5.222%
+on 0521, rounded to three decimals. This is a comparison of the two
+scorers under fixed calibration. Agreement alone cannot establish the
+biological accuracy of either result.
 
 ### Spot extraction and I/O
 
@@ -822,7 +875,101 @@ by the fixed `crop_width` have valid data outside and keep every barcode.
 The record lists which edges the margin applied to and the bounds of the
 kept centroids (`barcode_bounds`).
 
+## Reusing Python processes
+
+The [standard workflow](docs/analysis/standard.md#reusing-a-worker-across-fields)
+uses one interpreter for up to four fields of the same task. Each worker
+imports libraries and loads the task once. A group processes its fields
+in order, and a separate group can start on another worker. Each field
+with standalone work retains its own files and completion marker.
+
+Preprocess only writes histograms and QC examples. With histograms
+disabled, its jobs and completion check cover just the QC fields. For
+example, fields 4, 5 and 9 share one command with `-i 4,5,9`. When
+there are no outputs, the generated workflow omits both the field
+jobs and the Preprocess completion check. The saved task is still
+loaded by Optimize and Decode, and their inputs include the upstream
+dependencies needed to process the images.
+
+The four-field workflow was checked on 12 LOW fields from 0528 and
+eight fields from 0521, using one CPU and 4 GiB per worker. LOW ran
+one standalone Preprocess group for its three QC fields. The 0521
+run needed none. Compared with earlier runs that scheduled every field,
+all 166,918,646 raw rows and 7,785,748 filtered calls matched exactly,
+including row order and values. The comparison reused the fitted
+Optimize calibration. LOW refit the pooled threshold and reproduced its
+six arrays and cutoff exactly. The 0521 check reused the reference
+threshold.
+
+### Earlier comparison of process reuse
+
+The following benchmark predates the four-field default and the
+removal of empty Preprocess jobs.
+
+On 12 paired 0528 LOW fields, a worker had one CPU and 4 GiB. Each group
+ran both ways on the same worker, with the order reversed between groups.
+The following seconds per field include launching Python through exit,
+including all image reads, computation and output writes for each command.
+
+| Task | One field per process | Three fields per process |
+|---|---:|---:|
+| RigidWarp | 14.87 | 13.04 |
+| Preprocess | 4.92 | 2.60 |
+| Decode | 25.66 | 21.83 |
+| Filter05 | 6.79 | 4.33 |
+| **Summed worker time per field** | **52.24** | **41.80** |
+
+The four tasks used 20.0% less worker time in total. Two 0521 fields
+processed together showed a similar reduction. The test held Optimize
+calibration and the filtering threshold fixed. Independent threshold fits
+from each set of Decode tables reproduced the same histograms and cutoff
+within each acquisition. All 140,515,295 raw and 5,343,798 filtered rows
+matched exactly. Scheduling, queue time, calibration, threshold fitting
+and task-wide completion checks are excluded. Actual turnaround depends
+on available workers, storage and how evenly the groups finish.
+
 ## Registration
+
+### Shared fiducial frames in 2D
+
+`RigidWarp` estimates the translation of each round before Optimize. Two
+readouts can point to the same fiducial camera frame. For each FOV,
+`FiducialCorrelationWarp` uses the source filename and frame index together
+to identify repeats. It filters the reference once, computes its Fourier
+transform once, then correlates each distinct frame against that reference
+with the same 100× subpixel upsampling. The reference is also correlated
+with itself to preserve its error and phase measurements.
+
+For example, 22 channels sharing 11 frames including the reference require
+11 forward transforms and 11 correlations, down from 44 and 22. The task
+retains only the reference spectrum and each small registration result
+between frames. It still writes one transformation and one metrics row per
+channel in the original order. Each FOV starts with an empty cache.
+
+This runs automatically for 2D registration without a search window.
+Window centers can differ between channels that share a frame, so
+`search_window_px` keeps the per-channel search. The `register_3d` path
+and fluorescence image resampling are unchanged.
+
+On 14 paired MOP fields, registration fell from 28.09 to 12.39 seconds
+per FOV against `85a8dd3` with one CPU and 4 GiB per worker. Each field
+ran once per version on the same worker, alternating order across fields.
+These times include fiducial reads and output writes and exclude Python
+startup. Acquisitions with fewer shared frames can save less.
+
+| Dataset | FOVs | Previous s/FOV | Reuse s/FOV | Identical Filter05 rows |
+|---|---:|---:|---:|---:|
+| 0528 LOW | 12 | 27.98 | 12.37 | 4,865,446 |
+| 0521 | 2 | 28.80 | 12.52 | 478,352 |
+
+Each run used its own regenerated transformations and the same saved
+Optimize calibration for that dataset. Decode covered all seven z planes.
+Each version fitted its own pooled threshold at a nominal 5% misidentification
+target. All 312 transformation matrices, registration metrics, 140,515,295
+raw barcode records and 5,343,798 filtered records matched exactly, including
+the saved row order and index. The three filtered QC images also matched.
+
+### Depth registration
 
 **`FiducialDepthWarp3D`** (replaces `FiducialCorrelationWarp3D`). In thick,
 expanded tissue, the drift between rounds is not one offset: the gel swells
@@ -1133,14 +1280,55 @@ keep the usual reader.
 **Repeated draws.** When the same field and z index are sampled twice
 in one eligible round, OptimizeLoop assigns both to the same worker.
 It materializes separate barcode tables, samples and refactors for
-every draw, so each retains its weight. The worker only reuses results
-it just computed in that batch. Each new round uses its own calibration.
+every draw, so each retains its weight. Each worker loads the previous
+calibration once per batch, builds one decoder and computes the adaptive
+margin once per field. Each draw still records the calibration it used.
+A new batch, including a retry, loads the inputs again.
+
+For compatible 2D planes, Optimize and Decode read the registration table
+once when preparing the channels. They index the table by data channel in
+codebook bit order. The decoder builds the sparse codebook lookup once
+and shares it across row bands. The score calculation and tie order stay
+the same.
+
+**Reusing reference channels across rounds.** `reference_cache_mib` is an
+optional memory budget on `OptimizeLoop` with `num_workers` set to 1 and
+the standard `OptimizeIteration` task. The default is 0. On the accelerated
+crop path it can keep the filtered float32 reference channels for a field
+and z plane that will be drawn again. The saved draw order gives priority
+to planes needed sooner. Entries live only until the loop exits or the
+space is needed for another plane.
+
+A hit requires matching reference pixels, shifts, bit positions, image
+dimensions, crop, strip height and filter settings. MERlin checks the
+camera pixels by SHA-256. It still loads the raw planes for chromatic
+sampling, processes the other colors, applies the current intensity
+calibration and recomputes the calls and fits.
+
+**Single-worker cache benchmark.** Leave the cache off for the
+[standard workflow](docs/analysis/standard.json). On 12 fields with seven
+z planes each, the 800 MiB cache held two crops. Across ten rounds of
+12 draws, ten hits saved 0.50 seconds while 14 cache writes added
+3.62 seconds. These figures come from replaying the 24 affected draws
+twice, reversing the test order on each draw.
+
+| Optimize configuration | Mean elapsed (s) | Mean CPU (s) | Peak memory (MiB) |
+| --- | ---: | ---: | ---: |
+| Before the calibration and registration reuse changes | 392.2 | 288.26 | 2,392 |
+| Updated defaults, cache off | 392.2 | 283.54 | 2,036 |
+| Updated defaults with an 800 MiB cache | 392.2 | 286.53 | 2,792 |
+
+Each configuration ran three times with one CPU and 4 GiB. The workers
+read the same images concurrently from shared storage, so their elapsed
+times tracked one another closely. One complete calibration from each
+configuration fed an independent Decode and adaptive filtering run.
+All 4,865,446 filtered records matched across all 37 columns in row order.
 
 Fragment totals include setup, calibration, barcode output, chromatic
 measurements and optional TIFF writing. Earlier totals stopped after
 barcode writing. Compare complete fragment times when benchmarking.
 
-**Example timing.** On 3200 × 3200 DAX images with 22 readouts and a
+**Four-worker benchmark.** On 3200 × 3200 DAX images with 22 readouts and a
 252-word codebook, ten iterations of 12 draws took 94.2 seconds, down
 from 128.5 seconds at `ac69855`. Four persistent workers each had one CPU
 core and 4 GiB. The benchmark started with saved registration transforms,
@@ -1323,7 +1511,7 @@ has all the data needed for that fit when it writes each plane. With
 This compressed HDF5 file contains the stored barcode ID and area
 (uint16), mean intensity and minimum distance (float32). These are the
 original values, so changing the histogram resolution or intensity
-transform requires no new decoding. Filter still reads the complete
+transform requires no new decoding. By default Filter reads the complete
 records once to preserve all columns of the surviving rows.
 
 The option is enabled in [standard.json](docs/analysis/standard.json)
@@ -1494,6 +1682,65 @@ unstratified filter there. For a deduplicated molecule z is its brightest
 detection's plane, so the location is read at the voxel a partition by plane
 would assign. The filter refuses to run if the volumes' sidecar changed since
 the threshold was fit.
+
+### Reference filter output
+
+Set `"barcode_write_backend": "reference"` on the pooled
+`AdaptiveFilterBarcodes` task to store a selection instead of copying
+the surviving rows. This is useful when Decode will stay in place
+and few downstream steps need a full table. Copied HDF5 tables remain
+the default. See the [reader example](docs/analysis/standard.md#save-only-the-rows-selected-by-filter05).
+
+Threshold fitting needs the barcode ID to distinguish blank and coding
+calls. Once the threshold is fitted, selection needs only mean intensity,
+minimum distance and area. On preview fields the filter also reads z
+and the component label (`unique_id`) to mask the image. Standard Decode
+can supply the first three columns from its threshold cache. Packed and
+compact Decode tables can read the requested columns directly.
+
+A component label can recur on another plane, and a barcode ID can recur
+many times in one field. The file `barcode_data_<fov>.bits` therefore
+stores one bit per physical Decode row. The reader preserves the original
+column types, row order and pandas index, including duplicate labels.
+It checks a SHA-256 digest of the header and mask, the task names, field,
+target, selection count and the source file identity, size and timestamps.
+The header also records the fitted cutoff. The source check uses metadata
+and does not hash every Decode row.
+
+Keep the original Decode tables. A missing or changed source, a missing
+mask or a corrupt selection raises an error. Rerun the filter after
+replacing a source or refitting Threshold. A field with zero surviving
+calls is valid. If Decode omitted a table for an empty field, use copied
+output. Reference output requires the native pooled threshold from the
+same Decode, `filter_backend` set to `auto`, and z deduplication disabled.
+It supports read-only queries through MERlin. Choose copied output for
+direct HDF5 access, independent archives or repeated full-table reads.
+
+**Matched Filter05 replay.** One CPU and 4 GiB per worker, seven planes
+per field. Each row sums elapsed seconds over the fields, with source
+files preloaded before timing each method. Timings include cutoff lookup,
+selection, output and requested preview images. They exclude startup,
+Decode, threshold fitting, preloading and verification. The last two
+columns include a single full read through the MERlin reader.
+
+| Decode source | Fields | Copy | Reference | Copy + read | Reference + read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0528 LOW, 37 columns and threshold cache | 12 | 22.53 | 10.21 | 23.20 | 21.99 |
+| 0528 LOW, packed, 37 columns | 12 | 17.98 | 6.10 | 18.63 | 14.19 |
+| 0521, 15 columns and threshold cache | 8 | 4.46 | 1.84 | 4.63 | 3.26 |
+
+For each source the copied and reference outputs matched the corresponding
+saved result exactly. The 0528 checks covered 4,865,446 calls and three
+preview images. The earlier packed source had a different plane order
+and index from the newer standard run. Matching by field, plane and
+component gave identical values in every column. The 0521 check covered
+2,920,302 calls with previews disabled. Filter output alone fell from
+572.8 to 16.6 MB on standard 0528 and from 92.3 to 4.3 MB on 0521.
+
+Storage conditions matter. Without explicit preloading, filtering and
+one full read took 39.34 s copied and 38.33 s by reference on standard
+0528. On 0521 the corresponding times were 5.47 s and 6.92 s. Reading
+the full source repeatedly can outweigh the initial filtering savings.
 
 ## Molecule deduplication
 

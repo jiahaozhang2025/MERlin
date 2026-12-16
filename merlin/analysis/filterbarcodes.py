@@ -3,7 +3,6 @@ import os
 import time
 import numpy as np
 import pandas
-import zarr
 from scipy import optimize, special
 
 from merlin.core import analysistask
@@ -1271,6 +1270,8 @@ class AdaptiveFilterBarcodes(AbstractFilterBarcodes):
     is selected to achieve a specified misidentification rate.
     """
 
+    default_fragment_batch_size = 4
+
     def __init__(self, dataSet, parameters=None, analysisName=None):
         super().__init__(dataSet, parameters, analysisName)
 
@@ -1310,6 +1311,14 @@ class AdaptiveFilterBarcodes(AbstractFilterBarcodes):
         if self.parameters.get('filter_backend', 'auto') not in ('auto', 'legacy'):
             raise ValueError('filter_backend must be auto or legacy')
 
+        if self.parameters.get('barcode_write_backend') == 'reference':
+            if (type(self) is not AdaptiveFilterBarcodes
+                    or self.parameters.get('location_stratified')
+                    or self.parameters['remove_z_duplicated_barcodes']
+                    or self.parameters.get('filter_backend', 'auto') != 'auto'):
+                raise ValueError('Reference output requires pooled AdaptiveFilterBarcodes '
+                                 'with filter_backend=auto and no z deduplication')
+
         # Location-stratified threshold (select_barcodes). Read with .get:
         # absent (or false) nothing is filled in, so a pooled filter saves
         # the same parameters as before.
@@ -1329,6 +1338,12 @@ class AdaptiveFilterBarcodes(AbstractFilterBarcodes):
 
     def fragment_count(self):
         return len(self.dataSet.get_fovs())
+
+    def get_barcode_database(self):
+        if self.parameters.get('barcode_write_backend') == 'reference':
+            from merlin.util.barcodereference import ReferenceBarcodeDB
+            return ReferenceBarcodeDB(self.dataSet, self)
+        return super().get_barcode_database()
 
     def _write_filtered_images(self, fragmentIndex, barcodes) -> None:
         """Write the decoded image masked to the barcodes that survived.
@@ -1415,8 +1430,6 @@ class AdaptiveFilterBarcodes(AbstractFilterBarcodes):
             return self._run_stratified(fragmentIndex)
         adaptiveTask = self.dataSet.load_analysis_task(
             self.parameters['adaptive_task'])
-        decodeTask = self.dataSet.load_analysis_task(
-            self.parameters['decode_task'])
 
         threshold = adaptiveTask.calculate_threshold_for_misidentification_rate(
             self.parameters['misidentification_rate'])
@@ -1426,6 +1439,22 @@ class AdaptiveFilterBarcodes(AbstractFilterBarcodes):
                                'blank/coding assignments.')
 
         bcDatabase = self.get_barcode_database()
+        if self.parameters.get('barcode_write_backend') == 'reference':
+            if (type(adaptiveTask) is not GenerateAdaptiveThreshold
+                    or adaptiveTask.has_location_strata()
+                    or adaptiveTask.parameters['decode_task'] != self.parameters['decode_task']):
+                raise ValueError('Reference output requires a pooled threshold from the same Decode')
+            select = _pooled_selector(adaptiveTask, threshold)
+            if select is None:
+                raise ValueError('Reference output needs ordered threshold bins')
+            labels = (self.parameters['write_filtered_images']
+                      and fragmentIndex in self.parameters['write_filtered_fovs'])
+            qc = bcDatabase.write_selection(fragmentIndex, select, threshold, labels)
+            self._write_filtered_images_if_requested(fragmentIndex, qc)
+            return
+
+        decodeTask = self.dataSet.load_analysis_task(
+            self.parameters['decode_task'])
         source = decodeTask.get_barcode_database()
         currentBarcodes = None
         if (self.parameters.get('filter_backend', 'auto') == 'auto'

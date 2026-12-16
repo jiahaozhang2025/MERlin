@@ -572,10 +572,22 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         self.dataSet.get_logger(self).info(
             'Removed %i per-fragment result files after aggregation', removed)
 
+    def _batch_value(self, key, load):
+        """Only share inputs inside one worker's current calibration round."""
+        cache = getattr(self, '_batch_cache', None)
+        if cache is None:
+            return load()
+        if key not in cache:
+            cache[key] = load()
+        return cache[key]
+
+    def _batch_task(self, parameter):
+        return self._batch_value(parameter, lambda: self.dataSet.load_analysis_task(
+            self.parameters[parameter]))
+
     def get_codebook(self) -> Codebook:
-        preprocessTask = self.dataSet.load_analysis_task(
-            self.parameters['preprocess_task'])
-        return preprocessTask.get_codebook()
+        return self._batch_value(
+            'codebook', lambda: self._batch_task('preprocess_task').get_codebook())
     
     # used to load in the segmentation mask
     def get_segmentation_mask(self, fovIndex, zIndex):
@@ -585,6 +597,13 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         return segmentTask._load_mask_image(fovIndex, zIndex)
 
     # ---- crop region ----
+    def _adaptive_margins(self, fov):
+        if not self.parameters['adaptive_crop']:
+            return None
+        return self._batch_value(('margins', fov), lambda: decode.adaptive_margins(
+            self.dataSet, self._batch_task('preprocess_task').parameters['warp_task'],
+            fov, decode.task_crop_channels(self)))
+
     def _crop_bounds(self, fov: int):
         """(rowStart, rowEnd, colStart, colEnd) of fov's crop region under
         this task's settings, the region Decode computes with the same
@@ -595,8 +614,9 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         if cache is None:
             cache = self._cropBoundsCache = {}
         if fov not in cache:
-            cache[fov] = tuple(int(b) for b in
-                               decode.task_crop_bounds(self, fov))
+            bounds = decode.crop_bounds_from_margins(
+                self.dataSet, self.parameters['crop_width'], self._adaptive_margins(fov))
+            cache[fov] = tuple(int(b) for b in bounds)
         return cache[fov]
 
     def _crop_barcodes(self, barcodes: pandas.DataFrame, fov: int
@@ -620,7 +640,7 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
             return (False, False, False, False)
         return decode.margin_set_edges(
             self.parameters['crop_width'],
-            decode.task_adaptive_margins(self, fov))
+            self._adaptive_margins(fov))
 
     def _refactors_and_barcodes(self, decoder, di, pm, npt, d, fov: int,
                                 zIndex: int, areaThreshold, *, cropped=False):
@@ -693,7 +713,7 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         """What crop_bounds_<fov>.json holds; see get_crop_record."""
         h, w = self.dataSet.get_image_dimensions()
         channels = decode.task_crop_channels(self)
-        margins = decode.task_adaptive_margins(self, fov)
+        margins = self._adaptive_margins(fov)
         bounds = [int(b) for b in self._crop_bounds(fov)]
         record = {
             'fov': int(fov),
@@ -854,10 +874,14 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
             self.dataSet.save_pickle_analysis_result(
                 value, key, self.analysisName, resultIndex=target)
 
-    def _run_fragment_batch(self, groups):
+    def _run_fragment_batch(self, groups, reference_cache=None):
         """Run one worker's groups in order, retaining at most one raw plane."""
         with ExitStack() as reads:
             self._pending_reads = reads
+            self._reference_cache = reference_cache
+            if type(self) is OptimizeIteration:
+                self._batch_cache = {}
+                self._cropBoundsCache = {}
             try:
                 for pos, group in enumerate(groups):
                     self._next_fragment = (groups[pos + 1][0]
@@ -870,6 +894,7 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                         finally:
                             self._repeat_source = None
             finally:
+                self._batch_cache = self._reference_cache = None
                 self._pending_reads = self._raw_reader = self._next_fragment = None
 
     def _prepare_plane(self, task, fov, z, correction):
@@ -893,21 +918,35 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                 daxprefetch.prefetch(task, next_fov, [next_z], threads))
         return plane
 
+    def _decode_prepared(self, task, fov, z, correction, crop, match, prepared):
+        height = 256
+        cache = getattr(self, '_reference_cache', None)
+        if cache is None or crop is None:
+            return stripdecode.decode_plane(
+                task, fov, z, correction, crop, height, match, prepared=prepared)
+        started = time.perf_counter()
+        indices = [i for i, color in enumerate(self._get_bit_colors())
+                   if color == correction.referenceColor]
+        with cache.bands((fov, z), task, prepared, indices, crop, height) as (src, dst):
+            # Charge validation of the raw inputs to preprocessing.
+            setup = time.perf_counter() - started
+            result, spatial = stripdecode.decode_plane(
+                task, fov, z, correction, crop, height, match, prepared=prepared,
+                filtered_in=src, filtered_out=dst)
+            return result, spatial + setup
+
     def _run_analysis(self, fragmentIndex):
         source = getattr(self, '_repeat_source', None)
         if source is not None:
             return self._repeat_fragment(source, fragmentIndex)
         started = time.perf_counter()
-        preprocessTask = self.dataSet.load_analysis_task(
-                self.parameters['preprocess_task'])
-        codebook = self.get_codebook()
-
+        preprocessTask = self._batch_task('preprocess_task')
         fovIndex, zIndex = self.parameters['fov_index'][fragmentIndex]
 
-        scaleFactors = self._get_previous_scale_factors()
-        backgrounds = self._get_previous_backgrounds()
-        chromaticTransformations = \
-            self._get_previous_chromatic_transformations()
+        scaleFactors = self._batch_value('scales', self._get_previous_scale_factors)
+        backgrounds = self._batch_value('backgrounds', self._get_previous_backgrounds)
+        chromaticTransformations = self._batch_value(
+            'chromatic', self._get_previous_chromatic_transformations)
 
         self.dataSet.save_numpy_analysis_result(
             scaleFactors, 'previous_scale_factors', self.analysisName,
@@ -926,7 +965,8 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
 
         chromaticCorrector = aberration.RigidChromaticCorrector(
             chromaticTransformations, self.get_reference_color())
-        decoder = decoding.PixelBasedDecoder(codebook)
+        decoder = self._batch_value(
+            'decoder', lambda: decoding.PixelBasedDecoder(self.get_codebook()))
         areaThreshold = self.parameters['area_threshold']
         decoder.refactorAreaThreshold = areaThreshold
         decoder.barcodesSeenThreshold = self.parameters['min_barcodes_for_refactoring']
@@ -983,9 +1023,8 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
                 if (r1-r0) * (c1-c0) < 2**31:
                     packed = decoding.CalibrationTraces(prepared.shape[0], r1-r0, c1-c0)
             t1 = time.perf_counter()
-            (di, pm, npt, d), spatial = stripdecode.decode_plane(
-                preprocessTask, fovIndex, zIndex, chromaticCorrector,
-                crop, 256, match, prepared=prepared)
+            (di, pm, npt, d), spatial = self._decode_prepared(
+                preprocessTask, fovIndex, zIndex, chromaticCorrector, crop, match, prepared)
             if packed is not None:
                 npt, packed = packed, None
             t1 += spatial
@@ -1087,14 +1126,16 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         a cross-colour pair labelled the wrong way round enters the fit with
         its displacement negated.
         """
+        return self._batch_value('bit_colors', self._load_bit_colors)
+
+    def _load_bit_colors(self):
         dataOrganization = self.dataSet.get_data_organization()
         return [dataOrganization.get_data_channel_color(
             dataOrganization.get_data_channel_for_bit(x))
             for x in self.get_codebook().get_bit_names()]
 
     def _calculate_initial_scale_factors(self) -> np.ndarray:
-        preprocessTask = self.dataSet.load_analysis_task(
-            self.parameters['preprocess_task'])
+        preprocessTask = self._batch_task('preprocess_task')
         bitCount = self.get_codebook().get_bit_count()
 
         # Seed from the images instead of from ones. This is the whole fix for
@@ -1180,8 +1221,7 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         if 'previous_iteration' not in self.parameters:
             scaleFactors = self._calculate_initial_scale_factors()
         else:
-            previousIteration = self.dataSet.load_analysis_task(
-                self.parameters['previous_iteration'])
+            previousIteration = self._batch_task('previous_iteration')
             scaleFactors = previousIteration.get_scale_factors()
 
         return scaleFactors
@@ -1190,8 +1230,7 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         if 'previous_iteration' not in self.parameters:
             backgrounds = np.zeros(self.get_codebook().get_bit_count())
         else:
-            previousIteration = self.dataSet.load_analysis_task(
-                self.parameters['previous_iteration'])
+            previousIteration = self._batch_task('previous_iteration')
             backgrounds = previousIteration.get_backgrounds()
 
         return backgrounds
@@ -1223,8 +1262,7 @@ class OptimizeIteration(decode.BarcodeSavingParallelAnalysisTask):
         
         # this is a time consuming step... see above
         else:
-            previousIteration = self.dataSet.load_analysis_task(
-                self.parameters['previous_iteration'])
+            previousIteration = self._batch_task('previous_iteration')
             return previousIteration._get_chromatic_transformations()
 
     # TODO the next two functions could be in a utility class. Make a
@@ -2402,6 +2440,8 @@ class OptimizeLoop(analysistask.AnalysisTask):
                          that runs this task directly, rather than through
                          python -m merlin, needs the usual
                          if __name__ == '__main__' guard.
+      reference_cache_mib  optional single-worker budget for filtered reference
+                         channels shared between rounds (default 0, disabled)
     Every other parameter is given unchanged to every iteration.
     """
 
@@ -2409,7 +2449,7 @@ class OptimizeLoop(analysistask.AnalysisTask):
 
     _LOOP_PARAMETERS = ('iterations', 'random_seeds', 'random_seed_start',
                         'per_iteration', 'iteration_task', 'num_workers',
-                        'previous_iteration')
+                        'previous_iteration', 'reference_cache_mib')
     _BOOKKEEPING = ('merlin_version', 'module', 'class')
 
     def __init__(self, dataSet, parameters=None, analysisName=None):
@@ -2459,6 +2499,13 @@ class OptimizeLoop(analysistask.AnalysisTask):
                              % self.parameters['iteration_task'])
         self._iterationClass = iterationClass
 
+        budget = self.parameters.get('reference_cache_mib', 0)
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+            raise ValueError('reference_cache_mib must be a nonnegative integer')
+        if budget and (int(self.parameters['num_workers']) != 1
+                       or iterationClass is not OptimizeIteration):
+            raise ValueError('reference_cache_mib requires OptimizeIteration and num_workers=1')
+
         shared = {k: v for k, v in self.parameters.items()
                   if k not in self._LOOP_PARAMETERS + self._BOOKKEEPING}
         self._iterationNames = ['%s%d' % (self.analysisName, i + 1)
@@ -2495,7 +2542,7 @@ class OptimizeLoop(analysistask.AnalysisTask):
         return self._new_iteration(0).get_dependencies()
 
     def get_estimated_memory(self):
-        return 4000
+        return 4000 + self.parameters.get('reference_cache_mib', 0)
 
     def get_estimated_time(self):
         return 60 * len(self._iterationNames)
@@ -2532,9 +2579,17 @@ class OptimizeLoop(analysistask.AnalysisTask):
 
     def _run_analysis(self):
         workers = int(self.parameters['num_workers'])
+        budget = self.parameters.get('reference_cache_mib', 0)
+        cache = None
+        if budget:
+            draws = (self.dataSet.load_analysis_task_parameters(n)['fov_index']
+                     for n in self._iterationNames)
+            cache = stripdecode.ReferencePlaneCache(budget * 1024**2, draws)
         pool = None
         try:
             for i, name in enumerate(self._iterationNames):
+                if cache is not None:
+                    cache.start_round(i)
                 task = self.dataSet.load_analysis_task(name)
                 if not task.is_complete():
                     todo = [f for f in range(task.fragment_count())
@@ -2545,7 +2600,7 @@ class OptimizeLoop(analysistask.AnalysisTask):
                                          len(todo), workers), flush=True)
                     groups = task._fragment_groups(todo)
                     if workers <= 1:
-                        task._run_fragment_batch(groups)
+                        task._run_fragment_batch(groups, reference_cache=cache)
                     else:
                         if pool is None:
                             pool = self._start_pool(workers)

@@ -1,6 +1,10 @@
 """Process row strips with the usual MERlin camera-space sampling and filters."""
+from contextlib import contextmanager
 from functools import lru_cache
+import hashlib
+from math import prod
 from time import perf_counter
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -479,11 +483,13 @@ def _load_plans(task, fov, z, correction, raw_reader, *, stream, single_pass_war
     channels = [org.get_data_channel_for_bit(bit) for bit in task.get_codebook().get_bit_names()]
     if raw_reader is None:
         raw_reader = dataset.get_raw_image
+    # This 2D warp stores every data channel in one offsets file per FOV.
+    mappings = task.warpTask.get_transformation(fov)
     plans = []
     for channel in channels:
         raw = raw_reader(channel, fov, z_position)
         color = org.get_data_channel_color(channel)
-        mapping = task.warpTask.get_transformation(fov, channel)
+        mapping = mappings[channel]
         plans.append(_channel_plan(raw, color, correction, mapping, stream=stream,
                                    single_pass_warp=single_pass_warp))
         del raw
@@ -495,14 +501,104 @@ def prepare_plane(task, fov, z, correction, raw_reader=None):
     return RegisteredPlane(_load_plans(task, fov, z, correction, raw_reader, stream=False))
 
 
+class _ReferenceEntry(NamedTuple):
+    next_use: tuple
+    signature: tuple
+    pixels: np.ndarray
+
+
+class ReferencePlaneCache:
+    """Keep filtered reference channels until their next scheduled use in Optimize.
+
+    One loop, one worker. Draws guide eviction only. Check the actual sampling
+    inputs before every reuse, even when a task resumes partway through a round.
+    """
+
+    def __init__(self, budget_bytes, draws):
+        self.budget = budget_bytes
+        self._entries = {}
+        self._next = {}
+        previous = {}
+        for i, pairs in enumerate(draws):
+            for j, pair in enumerate(map(tuple, pairs)):
+                if pair in previous and previous[pair] != i:
+                    self._next[previous[pair], pair] = (i, j)
+                previous[pair] = i
+
+    def start_round(self, i):
+        self._round = i
+        # A resume can skip draws or entire rounds.
+        self._entries = {k: v for k, v in self._entries.items() if v.next_use[0] >= i}
+
+    def _make_room(self, size, following):
+        # Bypass this plane if every resident plane will be needed sooner.
+        free = self.budget - sum(e.pixels.nbytes for e in self._entries.values())
+        victims = []
+        for key in sorted(self._entries, key=lambda k: self._entries[k].next_use, reverse=True):
+            if free >= size or self._entries[key].next_use <= following:
+                break
+            victims.append(key)
+            free += self._entries[key].pixels.nbytes
+        if free < size:
+            return False
+        for key in victims:
+            del self._entries[key]
+        return True
+
+    @staticmethod
+    def _signature(task, prepared, indices, crop, height):
+        # Hash the contiguous camera pixels only for a candidate or a hit.
+        # The current intensity calibration is applied after these filters.
+        channels = []
+        for i in indices:
+            plan = prepared.plans[i]
+            channels.append((i, plan.shift, plan.image.dtype, hashlib.sha256(plan.image).digest()))
+        return (prepared.shape, crop, height, task._highPassSigma, task._lowPassSigma,
+                task._highPassClip, task._clipStage, cv2.useOptimized(), tuple(channels))
+
+    @contextmanager
+    def bands(self, pair, task, prepared, indices, crop, height):
+        """Yield per-bit sources or destinations. Publish only complete planes."""
+        following = self._next.get((self._round, pair))
+        entry = self._entries.pop(pair, None)
+        r0, r1, c0, c1 = crop
+        shape = (len(indices), r1 - r0, c1 - c0)
+        size = prod(shape) * np.dtype(np.float32).itemsize
+        if not indices or size > self.budget:
+            yield {}, {}
+            return
+
+        signature = None
+        if entry is not None:
+            signature = self._signature(task, prepared, indices, crop, height)
+            if entry.signature != signature:
+                entry = None
+        if entry is not None:
+            pixels = entry.pixels
+            yield dict(zip(indices, pixels)), {}
+        elif following is not None and self._make_room(size, following):
+            if signature is None:
+                signature = self._signature(task, prepared, indices, crop, height)
+            pixels = np.empty(shape, np.float32)
+            yield {}, dict(zip(indices, pixels))
+        else:
+            yield {}, {}
+            return
+        if following is not None:
+            self._entries[pair] = _ReferenceEntry(following, signature, pixels)
+
+
 def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader=None,
-                 *, prepared=None, direct_traces=False, single_pass_warp=False):
+                 *, prepared=None, direct_traces=False, single_pass_warp=False,
+                 filtered_in=None, filtered_out=None):
     """Decode through row bands and return whole-plane arrays and preprocessing time.
 
     The callback receives a reusable band and its slice in output coordinates.
     With direct_traces the callback also receives a view of the final
     trace array. Other outputs are copied before reusing the band.
     Optimize can retain the prepared plane to sample raw neighborhoods later.
+    filtered_in and filtered_out map reference bits to float32 crops, before
+    intensity calibration. Never give the decoder a view into cached pixels.
     """
     started = perf_counter()
     if prepared is None:
@@ -546,6 +642,9 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
         # the image the overlap may contain the entire last short strip.
         keep = last - (r0 + stop - halo) if reuse and stop < rows else 0
         for index, plan in enumerate(plans):
+            if filtered_in and index in filtered_in:
+                band[index] = filtered_in[index][row:stop]
+                continue
             options = {'required_columns': required_columns} if isinstance(plan, _AffineRows) else {}
             if reuse:
                 aligned = scratch[:last - first]
@@ -558,6 +657,8 @@ def decode_plane(task, fov, z, correction, crop, height, decode_band, raw_reader
             else:
                 aligned = plan.read(first, last, **options)
             _filter_strip(task, aligned, region=region, out=band[index])
+            if filtered_out and index in filtered_out:
+                filtered_out[index][row:stop] = band[index]
         common = keep
         processing_seconds += perf_counter() - started
 

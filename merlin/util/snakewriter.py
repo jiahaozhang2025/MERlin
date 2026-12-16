@@ -4,12 +4,24 @@ from merlin.core import analysistask
 from merlin.core import dataset
 
 
+_TASK_DEFAULT = object()
+
+
 class SnakemakeRule(object):
 
     def __init__(self, analysisTask: analysistask.AnalysisTask,
-                 pythonPath=None):
+                 pythonPath=None, fragment_batch_size=_TASK_DEFAULT):
         self._analysisTask = analysisTask
         self._pythonPath = pythonPath
+        if fragment_batch_size is _TASK_DEFAULT:
+            fragment_batch_size = getattr(type(analysisTask),
+                                          'default_fragment_batch_size', 1)
+        if type(fragment_batch_size) is not int or fragment_batch_size < 1:
+            raise ValueError('fragment_batch_size must be a positive integer')
+        if fragment_batch_size > 1 and not isinstance(
+                analysisTask, analysistask.ParallelAnalysisTask):
+            raise ValueError('fragment_batch_size requires a parallel task')
+        self._batch_size = fragment_batch_size
 
     @staticmethod
     def _add_quotes(stringIn):
@@ -19,10 +31,11 @@ class SnakemakeRule(object):
     def _clean_string(stringIn):
         return stringIn.replace('\\', '/')
 
-    def _expand_as_string(self, taskName, indexCount) -> str:
-        return 'expand(%s, g=list(range(%i)))' % (self._add_quotes(
-            self._analysisTask.dataSet.analysis_done_filename(taskName, '{g}')),
-            indexCount)
+    def _fragment_outputs(self, indices):
+        pattern = self._analysisTask.dataSet.analysis_done_filename(
+            self._analysisTask, '{g}')
+        return self._clean_string(
+            f'expand({self._add_quotes(pattern)}, g={indices!r})')
 
     def _generate_output(self) -> str:
         if isinstance(self._analysisTask, analysistask.ParallelAnalysisTask):
@@ -37,30 +50,24 @@ class SnakemakeRule(object):
                         self._analysisTask)))
 
     def _generate_current_task_inputs(self):
-        inputTasks = [self._analysisTask.dataSet.load_analysis_task(x)
-                      for x in self._analysisTask.get_dependencies()]
-        if len(inputTasks) > 0:
-            
-            # Using the ancient keyword causes incorrect scheduling order by snakemake
-            # https://github.com/snakemake/snakemake/issues/946
-            # May revert this keyword when the bug in snakemake is fixed.
-            #inputString = ','.join(['ancient(' + self._add_quotes(
-            #    x.dataSet.analysis_done_filename(x)) + ')'
-            #                        for x in inputTasks])
-            
-            inputString = ','.join([self._add_quotes(
-                x.dataSet.analysis_done_filename(x))
-                                    for x in inputTasks])
-        else:
-            inputString = ''
+        # A task with no standalone outputs still supplies parameters to its
+        # consumers. Keep its prerequisites (e.g. warp and hot pixels) in the DAG.
+        def markers(task):
+            for name in task.get_dependencies():
+                dep = task.dataSet.load_analysis_task(name)
+                if (isinstance(dep, analysistask.ParallelAnalysisTask)
+                        and not dep.required_fragments()):
+                    yield from markers(dep)
+                else:
+                    yield self._add_quotes(dep.dataSet.analysis_done_filename(dep))
 
-        return self._clean_string(inputString)
+        return self._clean_string(','.join(dict.fromkeys(markers(self._analysisTask))))
 
-    def _generate_message(self) -> str:
+    def _generate_message(self, indices='{wildcards.i}') -> str:
         messageString = \
             ''.join(['Running ', self._analysisTask.get_analysis_name()])
         if isinstance(self._analysisTask, analysistask.ParallelAnalysisTask):
-            messageString += ' {wildcards.i}'
+            messageString += ' ' + indices
         return self._add_quotes(messageString)
 
     def _base_shell_command(self) -> str:
@@ -78,10 +85,10 @@ class SnakemakeRule(object):
              '\"'])
         return shellString
 
-    def _generate_shell(self) -> str:
+    def _generate_shell(self, indices='{wildcards.i}') -> str:
         shellString = self._base_shell_command()
         if isinstance(self._analysisTask, analysistask.ParallelAnalysisTask):
-            shellString += ' -i {wildcards.i}'
+            shellString += ' -i ' + indices
         shellString += ' ' + self._clean_string(
             self._analysisTask.dataSet.dataSetName)
         return self._add_quotes(shellString)
@@ -95,41 +102,54 @@ class SnakemakeRule(object):
             self._analysisTask.dataSet.dataSetName)
         return self._add_quotes(shellString)
 
+    def _jobs(self):
+        """Yield the rule name, fragment markers and CLI selection per job."""
+        task = self._analysisTask
+        name = task.get_analysis_name()
+        if not isinstance(task, analysistask.ParallelAnalysisTask):
+            yield name, self._generate_output(), ''
+            return
+        indices = task.required_fragments()
+        if not indices:
+            return
+        if self._batch_size == 1:
+            yield name, self._generate_output(), '{wildcards.i}'
+            return
+        for start in range(0, len(indices), self._batch_size):
+            group = indices[start:start + self._batch_size]
+            first, last = group[0], group[-1]
+            if len(group) > 1 and last - first + 1 == len(group):
+                selection = f'{first}-{last}'
+            else:
+                selection = ','.join(map(str, group))
+            yield (f'{name}_batch_{first}', self._fragment_outputs(group),
+                   selection)
+
     def as_string(self) -> str:
-        fullString = ('rule %s:\n\tinput: %s\n\toutput: %s\n\tmessage: %s\n\t'
-                      + 'shell: %s\n\n') \
-                     % (self._analysisTask.get_analysis_name(),
-                        self._generate_current_task_inputs(),
-                        self._generate_output(),
-                        self._generate_message(),  self._generate_shell())
-        # for parallel tasks, add a second snakemake task to reduce the time
-        # it takes to generate DAGs
-        if isinstance(self._analysisTask, analysistask.ParallelAnalysisTask):
-            fullString += \
-                ('rule %s:\n\tinput: %s\n\toutput: %s\n\tmessage: %s\n\t'
-                 + 'shell: %s\n\n')\
-                % (self._analysisTask.get_analysis_name() + 'Done',
-                   self._clean_string(self._expand_as_string(
-                       self._analysisTask,
-                       self._analysisTask.fragment_count())),
-                   self._add_quotes(self._clean_string(
-                       self._analysisTask.dataSet.analysis_done_filename(
-                           self._analysisTask))),
-                   self._add_quotes(
-                       'Checking %s done' % self._analysisTask.analysisName),
-                   self._generate_done_shell())
+        task = self._analysisTask
+        inputs = self._generate_current_task_inputs()
+        fullString = ''.join(
+            f'rule {name}:\n\tinput: {inputs}\n\toutput: {outputs}\n'
+            f'\tmessage: {self._generate_message(indices)}\n'
+            f'\tshell: {self._generate_shell(indices)}\n\n'
+            for name, outputs, indices in self._jobs())
+        if fullString and isinstance(task, analysistask.ParallelAnalysisTask):
+            name = task.get_analysis_name()
+            done = self._clean_string(task.dataSet.analysis_done_filename(task))
+            fullString += (
+                f'rule {name}Done:\n\tinput: {self.full_output()}\n'
+                f'\toutput: {self._add_quotes(done)}\n'
+                f"\tmessage: 'Checking {name} done'\n"
+                f'\tshell: {self._generate_done_shell()}\n\n')
         return fullString
 
     def full_output(self) -> str:
         if isinstance(self._analysisTask, analysistask.ParallelAnalysisTask):
-            return self._clean_string(self._expand_as_string(
-                self._analysisTask.get_analysis_name(),
-                self._analysisTask.fragment_count()))
-        else:
-            return self._clean_string(
-                self._add_quotes(
-                    self._analysisTask.dataSet.analysis_done_filename(
-                        self._analysisTask)))
+            indices = self._analysisTask.required_fragments()
+            if not indices:
+                return self._generate_current_task_inputs()
+            return self._fragment_outputs(indices)
+        return self._generate_output()
 
 
 class SnakefileGenerator(object):
@@ -142,6 +162,7 @@ class SnakefileGenerator(object):
 
     def _parse_parameters(self):
         analysisTasks = {}
+        rules = {}
         for tDict in self._analysisParameters['analysis_tasks']:
             analysisModule = importlib.import_module(tDict['module'])
             analysisClass = getattr(analysisModule, tDict['task'])
@@ -149,14 +170,18 @@ class SnakefileGenerator(object):
             analysisName = tDict.get('analysis_name')
             newTask = analysisClass(
                     self._dataSet, analysisParameters, analysisName)
-            if newTask.get_analysis_name() in analysisTasks:
+            name = newTask.get_analysis_name()
+            if name in analysisTasks:
                 raise Exception('Analysis tasks must have unique names. ' +
-                                newTask.get_analysis_name() + ' is redundant.')
+                                name + ' is redundant.')
+            # Keep scheduling policy out of saved analysis parameters.
+            rules[name] = SnakemakeRule(
+                newTask, self._pythonPath, tDict.get('fragment_batch_size', _TASK_DEFAULT))
             # TODO This should be more careful to not overwrite an existing
             # analysis task that has already been run.
             newTask.save()
-            analysisTasks[newTask.get_analysis_name()] = newTask
-        return analysisTasks
+            analysisTasks[name] = newTask
+        return analysisTasks, rules
 
     def _identify_terminal_tasks(self, analysisTasks):
         taskGraph = networkx.DiGraph()
@@ -176,15 +201,12 @@ class SnakefileGenerator(object):
         Returns:
             the path to the generated snakemake workflow
         """
-        analysisTasks = self._parse_parameters()
+        analysisTasks, ruleList = self._parse_parameters()
         terminalTasks = self._identify_terminal_tasks(analysisTasks)
 
-        ruleList = {k: SnakemakeRule(v, self._pythonPath)
-                    for k, v in analysisTasks.items()}
-
-        workflowString = 'rule all: \n\tinput: ' + \
-            ','.join([ruleList[x].full_output()
-                      for x in terminalTasks]) + '\n\n'
+        targets = (ruleList[x].full_output() for x in terminalTasks)
+        workflowString = ('rule all: \n\tinput: ' +
+                          ','.join(filter(None, targets)) + '\n\n')
         workflowString += '\n'.join([x.as_string() for x in ruleList.values()])
 
         return self._dataSet.save_workflow(workflowString)

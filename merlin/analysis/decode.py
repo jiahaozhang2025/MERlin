@@ -2,7 +2,6 @@ import numpy as np
 import pandas
 import os
 import tempfile
-import zarr
 import tifffile
 import time
 import threading
@@ -11,7 +10,6 @@ from typing import List, Tuple
 
 from merlin.core import dataset
 from merlin.core import analysistask
-from merlin.analysis import depth
 from merlin.util import decoding
 from merlin.util import barcodedb
 from merlin.data.codebook import Codebook
@@ -72,6 +70,7 @@ def warp_transformations(warpTask, fov: int, dataChannels=None) -> list:
     if dataChannels is None:
         return transforms
     wanted = sorted({int(c) for c in dataChannels})
+    from merlin.analysis import depth
     if isinstance(warpTask, depth.FiducialDepthWarp3D):
         table = warpTask.get_transformation_table(fov)
         if len(table) != len(transforms):
@@ -142,9 +141,15 @@ def compute_crop_bounds(dataSet, warpTaskName, fov, cropWidth, adaptive,
     data channels (a decode task passes its codebook's channels); None takes
     every transformation of the warp task.
     """
+    margins = adaptive_margins(dataSet, warpTaskName, fov, dataChannels) if adaptive else None
+    return crop_bounds_from_margins(dataSet, cropWidth, margins)
+
+
+def crop_bounds_from_margins(dataSet, cropWidth, margins):
+    """Combine fixed widths with an already computed adaptive margin."""
     h, w = dataSet.get_image_dimensions()
-    margins = (adaptive_margins(dataSet, warpTaskName, fov, dataChannels)
-               if adaptive else (0, 0, 0, 0))
+    if margins is None:
+        margins = (0, 0, 0, 0)
     top, bottom, left, right = (max(fixed, margin) for fixed, margin
                                 in zip(crop_widths(cropWidth), margins))
     return (top, h - bottom, left, w - right)
@@ -289,6 +294,8 @@ class Decode(BarcodeSavingParallelAnalysisTask):
     """
 
     outputGroup = 'Decode'
+
+    default_fragment_batch_size = 4
 
     def __init__(self, dataSet: dataset.MERFISHDataSet,
                  parameters=None, analysisName=None):
@@ -442,9 +449,10 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                   and (self.parameters['tiling_factor'] or 0) <= 1)
         backend = self.parameters.setdefault(
             'dot_product_backend', 'sparse' if cpuDot else 'torch')
-        if backend not in ('torch', 'blocked', 'sparse'):
-            raise ValueError('dot_product_backend must be torch, blocked or sparse')
-        self.parameters.setdefault('decode_chunk_size', 2048 if backend == 'sparse' else 8192)
+        if backend not in ('torch', 'blocked', 'sparse', 'fused'):
+            raise ValueError('dot_product_backend must be torch, blocked, sparse or fused')
+        self.parameters.setdefault(
+            'decode_chunk_size', 2048 if backend in ('sparse', 'fused') else 8192)
         height = self.parameters.setdefault('decode_row_strip_height', 'auto')
         if height != 'auto' and (type(height) is not int or height < 0
                                  or height % decoding.DOT_PRODUCT_ROW_BLOCK):
@@ -775,6 +783,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
         writeZarr = self.parameters['decoded_image_format'] == 'zarr'
         if writeZarr and self.parameters['write_decoded_images'] \
                 and (fragmentIndex in self.parameters['write_decoded_fovs']):
+            import zarr
             zarr_path = self.dataSet._analysis_zarr_name(self, "decoded", fragmentIndex)
             zarr_out = zarr.open(zarr_path, mode = 'a',
                 shape = (zPositionCount, zarrChannels, *imageShape),
@@ -1006,6 +1015,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             return tifffile.imread(path)
         zarrPath = self.dataSet._analysis_zarr_name(self, 'decoded', fov)
         if os.path.exists(zarrPath):
+            import zarr
             source = zarr.open(zarrPath, mode='r')
             channelIndex = DECODED_IMAGE_CHANNELS.index(channel)
             if zIndex < source.shape[0] and channelIndex < source.shape[1]:
@@ -1122,7 +1132,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
             onTileDone = process_tile
 
         backend = self.parameters['dot_product_backend']
-        if stripHeight and backend != 'sparse':
+        if stripHeight and backend not in ('sparse', 'fused'):
             backend = 'blocked'
         decodeOptions = dict(
             lowPassSigma=0,
@@ -1156,7 +1166,7 @@ class Decode(BarcodeSavingParallelAnalysisTask):
                 preprocessTask, fov, zIndex, chromaticCorrector, crop, stripHeight,
                 decode_band, raw_reader=rawReader,
                 single_pass_warp=self.parameters['single_pass_warp'],
-                direct_traces=accumulatePixelTraces and backend == 'sparse')
+                direct_traces=accumulatePixelTraces and backend in ('sparse', 'fused'))
             decoder.last_decode_timings = decodeTimings
             # The stages are interleaved. Keep the existing timing buckets
             # by adding up preprocessing intervals across all the strips.

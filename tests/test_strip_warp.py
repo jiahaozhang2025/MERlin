@@ -408,13 +408,15 @@ class StripWarpTest(unittest.TestCase):
         from unittest.mock import patch
         org = SimpleNamespace(get_data_channel_for_bit=lambda bit: bit,
                               get_data_channel_color=lambda bit: 'ref')
-        book = SimpleNamespace(get_bit_names=lambda: [1, 2])
+        book = SimpleNamespace(get_bit_names=lambda: [2, 1])
         frames = {bit: np.arange(35 * 20, dtype='u2').reshape(35, 20) * bit
                   for bit in book.get_bit_names()}
         ds = SimpleNamespace(z_index_to_position=lambda z: z,
                              get_data_organization=lambda: org,
                              get_raw_image=lambda bit, fov, z: frames[bit])
-        warp = SimpleNamespace(get_transformation=lambda fov, bit: transform.SimilarityTransform())
+        from unittest.mock import Mock
+        warp = SimpleNamespace(get_transformation=Mock(return_value=[
+            None, transform.SimilarityTransform(), transform.SimilarityTransform(translation=(1, 0))]))
         task = SimpleNamespace(get_codebook=lambda: book, dataSet=ds, warpTask=warp,
                                _highPassSigma=0, _lowPassSigma=0, _highPassClip=False)
         sizes = []
@@ -426,7 +428,8 @@ class StripWarpTest(unittest.TestCase):
 
         with patch.object(stripdecode, '_check_preprocess'):
             result, _ = stripdecode.decode_plane(task, 1, 0, None, (1, 34, 3, 15), 16, receive)
-        expected = np.stack(list(frames.values()))[:, 1:34, 3:15]
+        warp.get_transformation.assert_called_once_with(1)
+        expected = np.stack([frames[2][1:34, 4:16], frames[1][1:34, 3:15]])
         self.assertEqual(sizes, [16, 16, 1])
         np.testing.assert_array_equal(result[0], expected)
         np.testing.assert_array_equal(result[1], expected[0])
