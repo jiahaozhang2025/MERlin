@@ -4,19 +4,21 @@ import hashlib,json
 import numpy as np
 import pandas as pd
 
-def map_fragments(cells,model,setup,apply_global):
-    from partition_masks import candidate_catalog
-    reverse={f:[] for f in range(52)}
-    for ref,entries in candidate_catalog(setup['offsets']).items():
+def map_fragments(cells,model,setup,apply_global,geometry=None):
+    import acquisition
+    from partition_masks import candidate_catalog,plane_depth
+    G=geometry or acquisition.current();L=setup['mask_layout'];ds=L['downsample']
+    reverse={f:[] for f in G.fovs}
+    for ref,entries in candidate_catalog(setup['offsets'],G.fovs).items():
         if str(ref) in model['models']:
             for seg,tx,ty,how in entries:reverse[seg].append((ref,tx,ty,how))
-    frames=[];width=2047*.1493
+    frames=[];width=G.last_px*G.mpp
     for seg,part in cells.groupby('stack'):
-        part=part.copy();n=len(part);xy=part[['cx_ds','cy_ds']].to_numpy()*2*.1493
-        z=part.cz_ds.to_numpy()+1-setup['offsets'].get('dz_global',0);candidates=[]
+        part=part.copy();n=len(part);xy=part[['cx_ds','cy_ds']].to_numpy()*ds*G.mpp
+        z=plane_depth(part.cz_ds.to_numpy(),L,setup['offsets'].get('dz_global',0));candidates=[]
         for ref,tx,ty,how in reverse[seg]:
-            native=np.c_[xy+(np.array(setup['crops'][str(ref)])-[tx,ty])*.1493,z]
-            valid=np.isfinite(native).all(1)&(native[:,2]>=1)&(native[:,2]<=149)&np.all((native[:,:2]>=0)&(native[:,:2]<=width),axis=1)
+            native=np.c_[xy+(np.array(setup['crops'][str(ref)])-[tx,ty])*G.mpp,z]
+            valid=np.isfinite(native).all(1)&(native[:,2]>=L['first_plane_um'])&(native[:,2]<=L['last_plane_um'])&np.all((native[:,:2]>=0)&(native[:,:2]<=width),axis=1)
             margin=np.minimum.reduce([native[:,0],width-native[:,0],native[:,1],width-native[:,1]])
             mapped=np.full((n,3),np.nan);mapped[valid]=apply_global(native[valid],ref,model)
             score=np.where(valid,margin+(1e4 if ref==seg else 0),-np.inf)
@@ -35,14 +37,14 @@ def map_fragments(cells,model,setup,apply_global):
     return pd.concat(frames,ignore_index=True)
 
 def run(root,config):
-    import camera_geometry
+    import acquisition,camera_geometry
     root=Path(root);partition=root/'partition_sjoin_v2';out=partition/'cell_coordinates_v3'
     if (out/'complete.json').exists():return
     out.mkdir(exist_ok=False)
     setup=json.loads((partition/'setup.json').read_text());model=json.loads(Path(setup['model']).read_text())
     archive=Path(config['mask_archive']);fr=pd.read_csv(partition/'exports/fragments_cell_ids.csv')
     sources=[];pieces=[]
-    for f in range(52):
+    for f in acquisition.current().fovs:
         p=archive/f'segmentation/cells/cells_{f:02d}.csv';sources.append(p)
         cell=pd.read_csv(p);cell['stack']=f;pieces.append(cell)
     cells=pd.concat(pieces,ignore_index=True).merge(fr,on=['stack','label'],validate='one_to_one')

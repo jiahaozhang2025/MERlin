@@ -5,13 +5,15 @@ import camera_geometry as gq
 import stitched_sampler as pilot
 
 MPP = pilot.MPP
+G = pilot.G
 
 
-def source_bounds(model, fov, z_limits=(1.,150.)):
+def source_bounds(model, fov, z_limits=None):
     """Conservative polynomial interval enclosure; used only for candidate pruning."""
     center=np.asarray(model['normalization']['center_xyz_um'],float)
     scale=np.asarray(model['normalization']['scale_xyz_um'],float)
-    native=np.array([[0.,0.,z_limits[0]],[2047*MPP,2047*MPP,z_limits[1]]])
+    if z_limits is None: z_limits = G.z_um
+    native=np.array([[0.,0.,z_limits[0]],[G.last_px*MPP,G.last_px*MPP,z_limits[1]]])
     q=(native-center)/scale
     def squared(lo,hi):
         return (0. if lo<=0<=hi else min(lo*lo,hi*hi),max(lo*lo,hi*hi))
@@ -37,16 +39,16 @@ def choose_sources(moving_xyz, model, z_limits=None):
     score=np.full(len(points),-np.inf)
     selected_native=np.full(points.shape,np.nan)
     for fov in sorted(map(int,model['models'])):
-        limits=(1.,150.) if z_limits is None else z_limits[fov]
+        limits=G.z_um if z_limits is None else z_limits[fov]
         bounds=source_bounds(model,fov,limits)
         possible=np.flatnonzero(np.all((points>=bounds[0])&(points<=bounds[1]),axis=1))
         if not len(possible):
             continue
         native=gq.inverse_global(points[possible],fov,model)
         xy=pilot.pixel_xy(native)
-        valid=np.isfinite(native).all(1)&np.all((xy>=0)&(xy<=2047),axis=1)
+        valid=np.isfinite(native).all(1)&np.all((xy>=0)&(xy<=G.last_px),axis=1)
         valid&=(native[:,2]>=limits[0])&(native[:,2]<=limits[1])
-        edge=np.min(np.c_[xy,2047-xy],axis=1)
+        edge=np.min(np.c_[xy,G.last_px-xy],axis=1)
         take=valid&(edge>score[possible])
         indexes=possible[take]
         score[indexes]=edge[take];owner[indexes]=fov+1;selected_native[indexes]=native[take]
@@ -58,7 +60,7 @@ class NativeAcquisition(pilot.NativeAcquisition):
         """Exactly the pilot's linear XYZ sampling, loading only the needed XY patch."""
         shape=native_xyz.shape[:-1];points=np.asarray(native_xyz).reshape(-1,3)
         frames,zs=self.frame_grid(row,fov);xy=pilot.pixel_xy(points)
-        valid=np.isfinite(points).all(1)&np.all((xy>=0)&(xy<=2047),axis=1)
+        valid=np.isfinite(points).all(1)&np.all((xy>=0)&(xy<=G.last_px),axis=1)
         valid&=(points[:,2]>=zs[0])&(points[:,2]<=zs[-1])
         output=np.zeros(len(points),np.float32)
         if np.any(valid):
@@ -69,7 +71,7 @@ class NativeAcquisition(pilot.NativeAcquisition):
                 for zi in np.unique(levels[weights>0]):
                     take=(levels==zi)&(weights>0);sample_xy=coords[take]
                     lo=np.floor(sample_xy.min(0)).astype(int)
-                    hi=np.minimum(np.floor(sample_xy.max(0)).astype(int)+2,2048)
+                    hi=np.minimum(np.floor(sample_xy.max(0)).astype(int)+2,G.frame_px)
                     patch=self.plane(row,fov,frames[zi])[lo[1]:hi[1],lo[0]:hi[0]].astype(np.float32)
                     sampled=ndimage.map_coordinates(patch,[sample_xy[:,1]-lo[1],sample_xy[:,0]-lo[0]],
                         order=1,mode='constant',cval=0,prefilter=False)

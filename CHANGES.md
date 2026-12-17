@@ -381,7 +381,9 @@ Opt-in tasks; nothing changes unless an analysis lists them
 - `StitchedInitialize`, `StitchedStage`, `StitchedFragments`: Decode a whole
   sample as one stitched volume, so molecules at FOV boundaries are decoded once.
 - Requires a reviewed registration before decoding and runs each stage against
-  frozen copies of its inputs and code; only the validated acquisition profile is accepted.
+  frozen copies of its inputs and code. The acquisition geometry is measured from the metadata;
+  the anchor FOV, search offsets for FOVs with a wrong stage record, the mask plane spacing and
+  the random seeds are settings.
 
 ## Minor changes
 

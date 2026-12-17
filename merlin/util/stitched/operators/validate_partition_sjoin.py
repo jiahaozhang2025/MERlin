@@ -94,18 +94,20 @@ def synthetic():
 if __name__ == '__main__':
     result={'synthetic':synthetic()}
     from partition_sjoin_core import mask_polygons, reference_polygons, spatial_pairs
-    from partition_masks import candidate_catalog
+    from partition_masks import candidate_catalog, mask_layout, mask_path, plane_index, OFFSETS, FRAGMENTS
+    import acquisition
+    G=acquisition.current()
     from full_sampling_radial import choose_sources
     root=ROOT
-    old=Path(CONFIG['mask_archive'])
+    old=Path(CONFIG['mask_archive']);L=mask_layout(old,CONFIG);ds=L['downsample']
     # Exact pixel footprints, including holes and disconnected pieces.
     mask=np.array([[1,1,1,0],[1,0,1,2],[1,1,1,2]],np.uint32)
-    polys=mask_polygons(mask,np.array([0,11,12]))
-    yy,xx=np.indices(mask.shape);xy=np.c_[xx.ravel()*2+.5,yy.ravel()*2+.5]*.1493
+    polys=mask_polygons(mask,np.array([0,11,12]),ds,G.mpp)
+    yy,xx=np.indices(mask.shape);xy=np.c_[xx.ravel()*ds+.5,yy.ravel()*ds+.5]*G.mpp
     pairs=spatial_pairs(xy,polys,0);actual=np.zeros(mask.size,int)
     actual[pairs[:,0]]=pairs[:,1]
     np.testing.assert_array_equal(actual,np.array([0,11,12])[mask.ravel()])
-    assert np.isclose(sum(p.area for p in polys.values()),np.count_nonzero(mask)*.2986**2)
+    assert np.isclose(sum(p.area for p in polys.values()),np.count_nonzero(mask)*(ds*G.mpp)**2)
     result['pixel_footprints_exact']=True
     # Actual decoded coordinates against actual reused mask outlines.
     reg=json.loads((root/'registration_accepted_radial_v1.json').read_text())
@@ -113,24 +115,24 @@ if __name__ == '__main__':
     frame=pd.read_csv(root/'full_filter_v1/exports/adaptive_filtered_z_deduplicated.csv.gz',nrows=200000,
                       usecols=['global_x','global_y','physical_z_um','barcode_id'],float_precision='round_trip')
     owner,native=choose_sources(frame[['global_x','global_y','physical_z_um']].to_numpy(),model)
-    valid=(owner>0)&(native[:,2]>=1)&(native[:,2]<=149)
-    ids=np.flatnonzero(valid); zz=np.rint(native[ids,2]-1).astype(int)
-    bins=(owner[ids].astype(int)-1)*149+zz
-    chosen=int(np.bincount(bins).argmax());f=chosen//149;z=chosen%149;rows=ids[bins==chosen]
-    offsets=json.loads((old/'segmentation/seg_offsets_final.json').read_text())
+    valid=(owner>0)&(native[:,2]>=L['first_plane_um'])&(native[:,2]<=L['last_plane_um'])
+    ids=np.flatnonzero(valid); zz=plane_index(native[ids,2],L).astype(int)
+    bins=(owner[ids].astype(int)-1)*L['planes']+zz
+    chosen=int(np.bincount(bins).argmax());f=chosen//L['planes'];z=chosen%L['planes'];rows=ids[bins==chosen]
+    offsets=json.loads((old/OFFSETS).read_text())
     aff=json.loads((old/'segmentation/aff_constants.json').read_text());pos=np.loadtxt(old/'data/positions.csv',delimiter=',')
-    crop=np.rint((np.array(aff[str(f)][:2])-pos[f])/.1493)
-    fragments=pd.read_csv(old/'segmentation/fragments_true_v71.csv');planes={}
+    crop=np.rint((np.array(aff[str(f)][:2])-pos[f])/G.mpp)
+    fragments=pd.read_csv(old/FRAGMENTS);planes={}
     candidates=candidate_catalog(offsets)[f]
     for j,tx,ty,how in candidates:
-        with np.load(old/f'segmentation/masks/masks_{j:02d}.npz') as d: m=d['masks'][z]
+        with np.load(mask_path(old,j)) as d: m=d['masks'][z]
         fr=fragments[fragments['stack']==j];mapping=np.zeros(max(int(m.max()),int(fr.label.max()))+1,np.int64)
         mapping[fr.label.to_numpy(int)]=fr.cell_uid.to_numpy(int)
-        planes[j]=mask_polygons(m,mapping)
-    polys=reference_polygons(planes,candidates,crop)
+        planes[j]=mask_polygons(m,mapping,ds,G.mpp)
+    polys=reference_polygons(planes,candidates,crop,G.mpp)
     cells=[SpatialFeature([list(p.geoms) if p.geom_type=='MultiPolygon' else [p]],f,uniqueID=u) for u,p in sorted(polys.items())]
     xyz=np.c_[native[rows,:2],np.zeros(len(rows))]
-    result['real_data']=check(cells,xyz,frame.barcode_id.to_numpy()[rows],len(pd.read_csv(root/'full_filter_v1/exports/codebook.csv')),.5,7182026)
+    result['real_data']=check(cells,xyz,frame.barcode_id.to_numpy()[rows],len(pd.read_csv(root/'full_filter_v1/exports/codebook.csv')),.5,int(CONFIG.get('partition_seed',0)))
     result['real_data'].update(reference_fov=f,mask_plane=z)
     result['passed']=True
     path=Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).with_name('synthetic_results.json')

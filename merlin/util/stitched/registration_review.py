@@ -42,12 +42,13 @@ def adopt(root,config):
     write(root/'registration_accepted_radial_v1.json',result)
 
 def review(root,config):
-    root=Path(root);out=root/'registration_review';out.mkdir(exist_ok=True)
+    import acquisition
+    root=Path(root);out=root/'registration_review';out.mkdir(exist_ok=True);fovs=acquisition.current().fovs
     sources={};rows=[];rounds={};all_pass=True;protected={str(root/'inventory.json'):sha(root/'inventory.json')}
     models={};unsupported={}
     for r in config['rounds']:
         current=[]
-        for f in range(52):
+        for f in fovs:
             p=root/f'image_qa_radial_full_v2/round{r}/fov{f}/complete.json';rec=read(p)
             assert rec['all_hashed_inputs_unchanged']
             for name,h in rec['input_sha256'].items():assert sha(name)==h,name
@@ -57,12 +58,12 @@ def review(root,config):
         rows.extend(current)
         within=metrics([w for w in current if w['kind']=='within']);cross=metrics([w for w in current if w['kind']=='cross'])
         depth=[]
-        for lo in range(0,150,25):
-            values=[w for w in current if w['kind']=='cross' and 'candidate_center_xyz_um' in w and lo<=w['candidate_center_xyz_um'][2]<lo+25]
-            depth.append(dict(z_range_um=[lo,lo+25],**metrics(values)))
+        for lo,hi in acquisition.depth_bins():
+            values=[w for w in current if w['kind']=='cross' and 'candidate_center_xyz_um' in w and lo<=w['candidate_center_xyz_um'][2]<hi]
+            depth.append(dict(z_range_um=[lo,hi],**metrics(values)))
         all_pass &= within['qualified_gates_pass'] and (not r or cross['qualified_gates_pass'] and all(d['qualified_gates_pass'] for d in depth))
         rounds[str(r)]=dict(within=within,cross=cross,cross_by_depth=depth,
-            cross_by_fov={str(f):metrics([w for w in current if w['kind']=='cross' and w['reference_source_fov']==f]) for f in range(52)})
+            cross_by_fov={str(f):metrics([w for w in current if w['kind']=='cross' and w['reference_source_fov']==f]) for f in fovs})
         family=root/f'registration_camera_radial_v2/round{r}';fit=read(family/'complete.json')
         all_pass &= bool(fit['optimizer']['success'] and not fit['jacobian_failed'])
         for name,h in fit['output_sha256'].items():assert sha(family/name)==h

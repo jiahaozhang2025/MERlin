@@ -46,7 +46,7 @@ def main():
     protected.update({str(p.resolve()):sha(p) for p in [calibration_path,calibration_plan_path,
         *[optimization/n for n in ['optimization.json','inputs.json','scale_factors.npy','backgrounds.npy']]]})
     inventory=json.loads((root/'inventory.json').read_text())
-    if inventory['source_fovs']!=list(range(52)) or len(inventory['codebook_indices'])!=1:
+    if inventory['source_fovs']!=list(inventory['geometry']['fovs']) or len(inventory['codebook_indices'])!=1:
         raise ValueError('Requested sample/codebook scope changed')
     acq=AuditedAcquisition(root,inventory)
     # zPos defines the common output reference lattice. Raw XML Z coordinates

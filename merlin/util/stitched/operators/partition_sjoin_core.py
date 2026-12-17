@@ -10,11 +10,11 @@ from shapely.geometry import shape
 from shapely.ops import unary_union
 
 
-def mask_polygons(mask, uid_map):
+def mask_polygons(mask, uid_map, downsample, mpp):
     from rasterio.features import shapes
     from affine import Affine
-    # Existing lookup round(full-resolution pixel)//2: exact pixel footprint.
-    transform = Affine(.2986, 0, -.5*.1493, 0, .2986, -.5*.1493)
+    # Existing lookup round(full-resolution pixel)//downsample: exact pixel footprint.
+    transform = Affine(downsample*mpp, 0, -.5*mpp, 0, downsample*mpp, -.5*mpp)
     result = {}
     for geo, label in shapes(mask.astype(np.int32), mask=mask > 0, transform=transform):
         uid = int(uid_map[int(label)])
@@ -25,11 +25,11 @@ def mask_polygons(mask, uid_map):
     return {uid: unary_union(parts) for uid, parts in result.items()}
 
 
-def reference_polygons(plane_maps, candidates, crop):
+def reference_polygons(plane_maps, candidates, crop, mpp):
     result = {}
     for j, tx, ty, how in candidates:
         for uid, poly in plane_maps[j].items():
-            moved = affinity.translate(poly, (.1493*(crop[0]-tx)), (.1493*(crop[1]-ty)))
+            moved = affinity.translate(poly, (mpp*(crop[0]-tx)), (mpp*(crop[1]-ty)))
             result.setdefault(uid, []).append(moved)
     return {uid: unary_union(parts) for uid, parts in result.items()}
 

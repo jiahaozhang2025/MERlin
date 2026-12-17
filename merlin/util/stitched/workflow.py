@@ -18,8 +18,8 @@ def configuration(dataset,parameters):
     """Resolve without analysis outputs: fragment counts work during DAG creation."""
     import merlin
     c=dict(parameters.get('configuration',{}))
-    if c.get('profile')!='40x_150z_52fov':
-        raise ValueError('Explicit supported acquisition profile 40x_150z_52fov required; other geometries need validation.')
+    if not isinstance(c.get('anchor_fov'),int) or isinstance(c.get('anchor_fov'),bool):
+        raise ValueError('Configuration needs anchor_fov: the FOV whose round-0 camera frame defines the global frame')
     if 'metadata_dir' not in c:
         c['metadata_dir']=str(Path(dataset.analysisPath)/'data')
         if not (Path(c['metadata_dir'])/'dataorganization.csv').exists():
@@ -42,10 +42,31 @@ def configuration(dataset,parameters):
         found=[r for r in org if r['readoutName']==bit]
         if len(found)!=1:raise ValueError('Missing or ambiguous readout '+bit)
         rows.append(found[0])
+    with (directory/'positions.csv').open() as f:fov_count=sum(1 for line in f if line.strip())
+    if not 0<=c['anchor_fov']<fov_count:raise ValueError('anchor_fov is not one of the %d FOVs in positions.csv'%fov_count)
+    check_settings(c,fov_count)
     c.update(metadata_dir=str(directory),raw_root=str(Path(c['raw_root']).resolve()),
-             codebook_file=books[0].name,bit_names=bits,codeword_count=len(words),
+             codebook_file=books[0].name,bit_names=bits,codeword_count=len(words),fov_count=fov_count,
              rounds=sorted({0,*[int(r['imagingRound']) for r in rows]}))
     return c
+
+
+def check_settings(c,fov_count):
+    """Reject malformed optional settings at configuration time, not hours into a run."""
+    offsets=c.get('search_offsets_um',{})
+    if not isinstance(offsets,dict):raise ValueError('search_offsets_um maps round -> {fov: [x, y, z] um}')
+    for r,shifts in offsets.items():
+        if not str(r).isdigit() or not isinstance(shifts,dict):raise ValueError('search_offsets_um maps round -> {fov: [x, y, z] um}')
+        for f,v in shifts.items():
+            if not str(f).isdigit() or int(f)>=fov_count:raise ValueError('search_offsets_um names FOV %s, not in positions.csv'%f)
+            if not isinstance(v,list) or len(v)!=3 or not all(isinstance(x,(int,float)) and not isinstance(x,bool) for x in v):
+                raise ValueError('search_offsets_um[%s][%s] must be [x, y, z] in um'%(r,f))
+    if c.get('mask_archive'):
+        for k in ['mask_first_plane_um','mask_plane_step_um']:
+            if not isinstance(c.get(k),(int,float)) or isinstance(c.get(k),bool):raise ValueError('A mask archive needs '+k)
+        if c['mask_plane_step_um']<=0:raise ValueError('mask_plane_step_um must be positive')
+    for k in ['partition_seed','analysis_seed']:
+        if k in c and (not isinstance(c[k],int) or isinstance(c[k],bool)):raise ValueError(k+' must be an integer')
 
 
 def initialize(root,config):
@@ -84,7 +105,7 @@ def verify_sources(root):
         if sha(Path(root)/name)!=h:raise RuntimeError('Frozen stitched input changed: '+name)
 
 
-def execute(root,stage,fragment=None,workers=52):
+def execute(root,stage,fragment=None,workers=1):
     root=Path(root);verify_sources(root)
     env=os.environ.copy();env.update(PYTHONDONTWRITEBYTECODE='1',PYTHONNOUSERSITE='1',OPENBLAS_NUM_THREADS='1',NUMEXPR_NUM_THREADS='1')
     config=read(root/'config.json');env['OMP_NUM_THREADS']=str(config['num_threads'])

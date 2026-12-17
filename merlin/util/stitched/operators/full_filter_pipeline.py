@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 from full_preprocess import sha
 from full_filter_operators import fit_streaming_threshold,deduplicate_identity,blank_estimate,validate_chunk
+import acquisition
 
 COMPRESSION=dict(method='gzip',compresslevel=1)
 TEXT_DTYPES={'barcode_uid':'string','registration_uncertainty_rounds':'string','registration_uncertainty_regions':'string'}
@@ -99,7 +100,7 @@ def dedup_identity(threshold_path,identity,canonical_function,output):
         if sha(part['path'])!=part['sha256']:raise RuntimeError('Selected barcode partition changed')
         frame=pd.read_csv(part['path'],dtype=TEXT_DTYPES,float_precision='round_trip')
         if len(frame)!=part['rows'] or not (frame.barcode_id==identity).all():raise ValueError('Incomplete codeword partition')
-        kept,removed=deduplicate_identity(frame,threshold['z_positions_um'],canonical_function)
+        kept,removed=deduplicate_identity(frame,threshold['z_positions_um'],canonical_function,acquisition.current().mpp)
         if sha(part['path'])!=part['sha256']:raise RuntimeError('Partition changed during dedup')
     else:
         kept=pd.DataFrame(columns=threshold['schema']);removed=kept.copy()

@@ -29,13 +29,15 @@ def call(name,*args,receipt=None):
 def preflight():
     import xml.etree.ElementTree as ET
     import bead_cloud as bc
+    import acquisition
     data=ROOT/'inputs';raw=Path(CONFIG['raw_root'])
     micro=read(data/'microscope_parameters.json')
-    if micro['microns_per_pixel']!=.1493 or micro['image_dimensions']!=[2048,2048]:raise ValueError('Unsupported microscope geometry for the validated profile')
-    positions=np.loadtxt(data/'positions.csv',delimiter=',').tolist()
+    height,width_px=micro['image_dimensions']
+    if height!=width_px:raise ValueError('Stitched registration assumes square camera frames')
+    positions=np.loadtxt(data/'positions.csv',delimiter=',',ndmin=2).tolist()
     with (data/'filemap.csv').open() as f:fovs=sorted({int(r['fov']) for r in csv.DictReader(f)})
-    if fovs!=list(range(52)) or len(positions)!=52:raise ValueError('The current validated profile requires52 sourceFOVs, anchor13')
-    tasks=[];frame_bytes=2048*2048*2
+    if len(positions)!=len(fovs):raise ValueError('positions.csv and filemap.csv list different numbers of FOVs')
+    tasks=[];frame_bytes=width_px*width_px*2;depths=None
     for r in CONFIG['rounds']:
         for f in fovs:
             path,frames,zs,_,_=bc.raw_metadata(data,raw,f,r)
@@ -43,20 +45,26 @@ def preflight():
             assert len(nodes)==1
             schedule=np.array([float(x) for x in nodes[0].split(',')])
             assert path.stat().st_size==len(schedule)*frame_bytes and abs(schedule[0])<1e-6
-            assert len(zs)==150 and np.allclose(schedule[frames],zs,rtol=0,atol=1e-6)
+            assert np.allclose(schedule[frames],zs,rtol=0,atol=1e-6)
+            if depths is None:depths=zs
+            elif len(zs)!=len(depths) or not np.allclose(zs,depths,rtol=0,atol=1e-6):
+                raise ValueError('Every FOV and round must share one fiducial depth schedule')
             tasks.append(dict(index=len(tasks),fov=f,round=r,raw_path=str(path),raw_size=path.stat().st_size,
                 raw_mtime_ns=path.stat().st_mtime_ns,xml_path=str(xml),xml_sha256=sha(xml),frame_count=len(schedule)))
-    edges=[];width=2048*.1493
+    geometry=acquisition.use(dict(microns_per_pixel=float(micro['microns_per_pixel']),frame_px=int(width_px),fovs=fovs,
+        anchor_fov=int(CONFIG['anchor_fov']),z_um=(float(depths[0]),float(depths[-1]))))
+    edges=[];width=geometry.width_um
     for a in fovs:
         for b in fovs[a+1:]:
             dx,dy=np.abs(np.array(positions[a])-positions[b])
             if (dx<5 and 0<dy<width) or (dy<5 and 0<dx<width):edges.append([a,b])
     save(ROOT/'inventory.json',dict(status='PREFLIGHT_PASS',source_fovs=fovs,positions=positions,side_edges=edges,
-        rounds=CONFIG['rounds'],reference_round=0,reference_anchor_fov=13,codebook_indices=[CONFIG['codebook_index']],
+        rounds=CONFIG['rounds'],reference_round=0,reference_anchor_fov=geometry.anchor_fov,codebook_indices=[CONFIG['codebook_index']],
+        geometry=geometry.as_dict(),
         tasks=tasks,metadata_sha256={p.name:sha(p) for p in data.iterdir()},data_dir=str(data),raw_root=str(raw),output_root=str(ROOT)))
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('stage');p.add_argument('--fragment',type=int);p.add_argument('--workers',type=int,default=52);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('stage');p.add_argument('--fragment',type=int);p.add_argument('--workers',type=int,default=1);a=p.parse_args()
     stage=a.stage;i=a.fragment
     for name,h in read(ROOT/'frozen_sources.json').items():assert sha(ROOT/name)==h,name
     done=ROOT/'stage_receipts'/f'{stage}_{i}.json'

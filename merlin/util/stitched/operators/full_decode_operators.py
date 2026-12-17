@@ -1,6 +1,6 @@
 """Canonical component extraction with disjoint global output ownership."""
 import numpy as np
-from tile_layout import owner_for_global_xy,MPP
+from tile_layout import owner_for_global_xy,MPP,G
 
 class DecodeHaloTooSmall(RuntimeError):pass
 
@@ -43,7 +43,7 @@ def decode_with_context(produce,tile,layout,canonical_decode_arrays,codebook,Dec
  attempts=[]
  for halo in halos:
   image,support,owners,provenance=produce(halo)
-  if owners.shape!=image.shape or owners.dtype!=np.uint16 or np.any(owners>52):raise ValueError('Invalid full-sample source ownership')
+  if owners.shape!=image.shape or owners.dtype!=np.uint16 or np.any(owners>G.fov_count):raise ValueError('Invalid full-sample source ownership')
   if np.any(owners[:,support]==0):raise ValueError('Required source absent inside decode support')
   origin=np.asarray(tile['origin_xy_um'])-halo*MPP
   frame,rasters,report=canonical_decode_arrays(image,support,owners,codebook,Decoder,scales,backgrounds,z_index,z_um,origin,num_threads)
@@ -53,5 +53,5 @@ def decode_with_context(produce,tile,layout,canonical_decode_arrays,codebook,Dec
   return owned,rasters,dict(canonical_canvas_report=report,ownership=ownership,preprocessing=provenance,
    halo_retries=attempts,raw_barcodes=len(owned),raw_blank_barcodes=int(owned.is_blank.sum()),
    output_tile=int(tile['tile_id']),z_index=int(z_index),physical_z_um=float(z_um),
-   source_owner_code_to_fov={'0':None,**{str(f+1):f for f in range(52)}})
+   source_owner_code_to_fov={'0':None,**{str(f+1):f for f in G.fovs}})
  raise DecodeHaloTooSmall('No output written; still truncated at maximum context: '+str(attempts))

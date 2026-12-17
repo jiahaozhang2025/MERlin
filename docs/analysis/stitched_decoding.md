@@ -5,9 +5,12 @@ and decoded as one stitched volume instead of FOV by FOV, so a molecule at a FOV
 boundary is decoded once, with the surrounding image from the neighbouring FOVs.
 This file is what the configure command below writes, with placeholder paths.
 
-Only the acquisition profile `40x_150z_52fov` is accepted (52 FOVs, 2048 x 2048
-frames at 0.1493 um/px, 150 fiducial planes); other geometries are rejected
-until they are validated.
+The acquisition geometry is measured, not assumed: `StitchedInitialize` reads
+the pixel size and frame size from `microscope_parameters.json`, the FOVs from
+`filemap.csv` and the depth range from the fiducial schedule, and writes them
+to `inventory.json`. Frames must be square, FOVs numbered 0..n-1, and every
+FOV and round must share one fiducial depth schedule; anything else is
+rejected.
 
 ## Create the json
 
@@ -20,14 +23,25 @@ until they are validated.
       --metadata-dir /path/to/metadata \
       --raw-root /path/to/raw \
       --codebook-index 0 \
+      --anchor-fov 20 \
       --review-decision /path/to/alignment_decision.json \
       --mask-archive /path/to/mask_archive \
+      --mask-first-plane-um 1 --mask-plane-step-um 1 \
       --analysis-report
 
 - `--metadata-dir`: `positions.csv`, `dataorganization.csv`, `filemap.csv`,
   `microscope_parameters.json` and `codebook_<index>_<name>.csv`.
+- `--anchor-fov`: the FOV whose round-0 camera frame defines the global
+  frame. Pick one near the middle of the tissue with neighbours on all sides.
 - One codebook per run; give each codebook its own `--prefix` or analysis
   directory.
+- `--search-offsets offsets.json`: only for FOVs whose recorded stage position
+  is off by more than the within-round search window (8 um in x and y). The file
+  maps round -> FOV -> `[x, y, z]` um added to the stage position before the
+  search, e.g. `{"0": {"0": [-40, -80, 0]}}`. It only moves where the search starts.
+- `--decode-workers` (default 32): parallel fragments of `StitchedDecode`.
+- `--partition-seed`, `--analysis-seed` (default 0): random seeds for
+  assigning barcodes shared by several cells and for the report's clustering.
 - Omit `--mask-archive` and `--analysis-report` for barcodes only.
 - `--reuse-registration <accepted manifest>` replaces `--review-decision` to
   reuse an already reviewed registration of the same sample.
@@ -36,6 +50,25 @@ until they are validated.
 
 Use the json like any analysis json (`merlin -a ... --generate-only`, then run
 the tasks).
+
+## Mask archive
+
+`--mask-archive` points to an existing 3-D segmentation, one label volume per
+FOV in that FOV's native camera frame:
+
+| Path | Content |
+| --- | --- |
+| `segmentation/masks/masks_NN.npz` | label stack `masks` (planes, rows, columns) of FOV `NN`; rows and columns may be downsampled by an integer factor |
+| `segmentation/cells/cells_NN.csv` | fragment centres of FOV `NN` |
+| `segmentation/fragments.csv` | stack, label -> `cell_uid` |
+| `segmentation/cells.csv` | one row per `cell_uid` |
+| `segmentation/offsets.json` | per-FOV and pairwise mask offsets |
+| `segmentation/aff_constants.json` | per-FOV crop origins (stage um) |
+| `data/positions.csv` | stage positions of the segmented FOVs |
+
+The plane count, the frame size and the downsampling are read from the npz
+headers. `--mask-first-plane-um` and `--mask-plane-step-um` give the native
+fiducial depth of mask plane 0 and the depth between planes.
 
 ## Tasks
 

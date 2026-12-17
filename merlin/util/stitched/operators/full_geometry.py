@@ -3,16 +3,18 @@ import numpy as np
 from scipy import sparse
 from scipy.optimize import least_squares
 
+import acquisition
 import fit_graph as fg
 import global_quadratic as gq
 
 
 def configure(inventory):
     fovs = tuple(inventory['source_fovs'])
-    if 13 not in fovs or len(set(fovs)) != len(fovs):
-        raise ValueError('Unique source FOVs including anchor13 required')
+    anchor = acquisition.current().anchor_fov
+    if anchor not in fovs or len(set(fovs)) != len(fovs):
+        raise ValueError('Unique source FOVs including the anchor FOV required')
     edges = [tuple(e) for e in inventory['side_edges']]
-    reached = {13}
+    reached = {anchor}
     while True:
         new = reached | {f for e in edges if set(e) & reached for f in e}
         if new == reached:
@@ -32,9 +34,11 @@ def fit_model(clouds, edges, cfg):
     fovs = tuple(gq.FOVS)
     if set(clouds) != set(fovs):
         raise ValueError('Source clouds do not match configured graph')
-    unknown = [f for f in fovs if f != 13]
+    anchor = acquisition.current().anchor_fov
+    unknown = [f for f in fovs if f != anchor]
     width = cfg['image_width_pixels'] * cfg['microns_per_pixel']
-    center, scale = np.array([width/2, width/2, 75.]), np.array([100., 100., 50.])
+    depth = acquisition.current().z_um[1]
+    center, scale = np.array([width/2, width/2, depth/2]), np.array([100., 100., depth/3])
     residual_scale = np.array([cfg['microns_per_pixel']]*2 + [1.])
     ncols = len(unknown) * 21
     ndata = sum(len(e['training_pairs']) for e in edges) * 3
@@ -47,7 +51,7 @@ def fit_model(clouds, edges, cfg):
         aa, bb = clouds[k][pair[:, 0]], clouds[n][pair[:, 1]]
         base[offset:offset+3*len(pair)] = ((aa + fg.seed_origin(k) - bb - fg.seed_origin(n))/residual_scale).ravel()
         for fov, pp, sign in [(k, aa, 1.), (n, bb, -1.)]:
-            if fov == 13:
+            if fov == anchor:
                 continue
             fi = unknown.index(fov)
             features = gq.basis(pp, center, scale)
@@ -72,8 +76,8 @@ def fit_model(clouds, edges, cfg):
         jac=lambda p: design.copy(), loss='soft_l1', f_scale=1., max_nfev=1000,
         ftol=1e-12, xtol=1e-12, gtol=1e-12, tr_solver='lsmr',
         tr_options=dict(atol=1e-12, btol=1e-12, maxiter=max(1000, 4*ncols)))
-    model = dict(model_type='native_xyz_to_anchor13_global_quadratic_displacement',
-        anchor_fov=13, coordinate_units='micrometers', coordinate_order='xyz',
+    model = dict(model_type='native_xyz_to_anchor_global_quadratic_displacement',
+        anchor_fov=anchor, coordinate_units='micrometers', coordinate_order='xyz',
         equation='global = native + stage_origin + [1,qx,qy,qz,qx^2,qy^2,qx*qy] @ beta; q=(native-center)/scale',
         normalization=dict(center_xyz_um=center.tolist(), scale_xyz_um=scale.tolist()),
         features=gq.FEATURE_NAMES, models={}, optimization=dict(loss='soft_l1', f_scale=1.,
@@ -83,6 +87,6 @@ def fit_model(clouds, edges, cfg):
             sources=len(fovs), coefficients=ncols, training_residual_rows=ndata,
             objective_uses='Only central-slab training ties plus identical fixed zero-deformation prior'))
     for fov in fovs:
-        beta = np.zeros((7,3)) if fov == 13 else fit.x[unknown.index(fov)*21:unknown.index(fov)*21+21].reshape(7,3)
+        beta = np.zeros((7,3)) if fov == anchor else fit.x[unknown.index(fov)*21:unknown.index(fov)*21+21].reshape(7,3)
         model['models'][str(fov)] = dict(stage_origin_xyz_um=fg.seed_origin(fov).tolist(), coefficients_7x3_um=beta.tolist())
     return model

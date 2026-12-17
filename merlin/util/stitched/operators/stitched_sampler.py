@@ -10,17 +10,18 @@ import numpy as np
 from scipy import ndimage
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import global_quadratic as gq
+import acquisition
 from bead_cloud import numbers
 
-FOVS=(13,14,25,26)
-MPP=.1493
+G=acquisition.current()
+MPP=G.mpp
 
 def pixel_xy(native_xyz):
  xy=np.asarray(native_xyz)[...,:2]/MPP
  # Remove floating point roundoff at exact pixel centers only; this does not
  # admit any measurable out-of-camera support or pad missing acquisitions.
  xy=np.where(np.abs(xy)<1e-9,0.,xy)
- return np.where(np.abs(xy-2047)<1e-9,2047.,xy)
+ return np.where(np.abs(xy-G.last_px)<1e-9,float(G.last_px),xy)
 
 class NativeAcquisition:
  def __init__(self,data_dir,raw_root):
@@ -70,7 +71,7 @@ class NativeAcquisition:
   frames,zs=self.frame_grid(row,fov)
   if len(frames)!=len(zs) or np.any(np.diff(zs)<=0):raise ValueError('Bad signal frame/Z ordering')
   xy=pixel_xy(p)
-  valid=np.isfinite(p).all(1)&(xy[:,0]>=0)&(xy[:,0]<=2047)&(xy[:,1]>=0)&(xy[:,1]<=2047)&(p[:,2]>=zs[0])&(p[:,2]<=zs[-1])
+  valid=np.isfinite(p).all(1)&(xy[:,0]>=0)&(xy[:,0]<=G.last_px)&(xy[:,1]>=0)&(xy[:,1]<=G.last_px)&(p[:,2]>=zs[0])&(p[:,2]<=zs[-1])
   output=np.zeros(len(p),np.float32)
   if np.any(valid):
    inds=np.flatnonzero(valid); pp=p[valid]; coords=xy[valid]
@@ -90,35 +91,6 @@ def reference_grid(origin_xy_um,z_um,shape,halo=0):
  yy,xx=np.mgrid[-halo:shape[0]+halo,-halo:shape[1]+halo]
  return np.stack([origin_xy_um[0]+xx*MPP,origin_xy_um[1]+yy*MPP,np.full(xx.shape,z_um)],axis=-1)
 
-def native_maps(global_xyz,within_model,cross_model=None):
- if cross_model is None:moving=np.asarray(global_xyz)
- else:
-  import cross_round
-  moving=cross_round.inverse_cross(global_xyz,cross_model)
- return {f:gq.inverse_global(moving,f,within_model) for f in FOVS}
-
-def stitch_bit(acquisition,row,maps):
- """Select one acquired source by distance to the native XY camera edge.
-
-Same geometry gives same source for both colors of a round; masks remain
-bit-specific when physical Z grids differ. No intensity-weighted selection.
-"""
- shape=next(iter(maps.values())).shape[:-1]
- image=np.zeros(shape,np.float32);score=np.full(shape,-np.inf,np.float32);owner=np.zeros(shape,np.uint8)
- for i,f in enumerate(FOVS,1):
-  _,zs=acquisition.frame_grid(row,f)
-  p=maps[f];xy=pixel_xy(p);x,y=xy[...,0],xy[...,1]
-  valid=np.isfinite(p).all(-1)&(x>=0)&(x<=2047)&(y>=0)&(y<=2047)&(p[...,2]>=zs[0])&(p[...,2]<=zs[-1])
-  edge=np.minimum.reduce([x,y,2047-x,2047-y]);take=valid&(edge>score)
-  score[take]=edge[take];owner[take]=i
- for i,f in enumerate(FOVS,1):
-  take=owner==i
-  # Decide final ownership before sampling; avoid reading overwritten sources.
-  if np.any(take):
-   values,ok=acquisition.sample(row,f,maps[f][take]);assert ok.all()
-   image[take]=values
- return image,owner>0,owner
-
 def canonical_preprocessor(fork):
  sys.path.insert(0,str(fork))
  from merlin.analysis.preprocess import DeconvolutionPreprocess
@@ -128,29 +100,3 @@ def canonical_preprocessor(fork):
  p._highPassSigma=3;p._fftHighPassSigma=0;p._fftTransfer=None;p._lowPassSigma=1
  p._deconSigma=2;p._deconIterations=5;p._fftHighPassClip=True;p._thresholdSubtractN=0.;p._thresholdSubtractMode='none'
  return p
-
-def preprocess_plane(acquisition,bit_names,round_models,z_um,origin_xy_um,shape,fork,halo=64,progress=False):
- """Stitch registered raw images first, then canonical preprocessing."""
- grid=reference_grid(origin_xy_um,z_um,shape,halo);pre=canonical_preprocessor(fork);started=time.time()
- result=np.empty((len(bit_names),*shape),np.float32);complete=np.ones(grid.shape[:2],bool)
- owners=[];round_current=None;maps=None
- order=sorted(enumerate(bit_names),key=lambda item:int(acquisition.bit_row(item[1])['imagingRound']))
- for bi,bit in order:
-  row=acquisition.bit_row(bit);r=int(row['imagingRound'])
-  if r!=round_current:
-   entry=round_models[r];maps=native_maps(grid,entry['within'],entry.get('cross'));round_current=r
-  raw,valid,owner=stitch_bit(acquisition,row,maps)
-  processed=pre._preprocess_image(raw)
-  result[bi]=processed[halo:halo+shape[0],halo:halo+shape[1]]
-  complete &= valid
-  owners.append((bi,owner[halo:halo+shape[0],halo:halo+shape[1]].copy()))
-  if progress:print(json.dumps(dict(bit=bit,round=r,z_um=z_um,raw_acquired_fraction=float(valid.mean()),elapsed_seconds=time.time()-started)),flush=True)
- # Include the complete canonical filtering footprint and a safety margin.
- # Padding invalidates array edges, but output starts64px inside this context.
- # Square kernels compose to a square footprint: Euclidean distance would
- # wrongly admit a diagonally adjacent missing pixel inside that footprint.
- safe=ndimage.minimum_filter(complete,size=2*halo+1,mode='constant',cval=0)
- supported=safe[halo:halo+shape[0],halo:halo+shape[1]]
- result[:,~supported]=0
- owner_stack=np.stack([x[1] for x in sorted(owners)])
- return result,supported,owner_stack

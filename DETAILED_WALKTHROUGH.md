@@ -129,7 +129,8 @@ Rebuild the optional extension after updating. If the fused path is
 unavailable the decoder can use sparse or blocked matching. Use fresh
 Decode, Threshold and Filter05 outputs when switching scorers.
 
-**Fused scoring benchmark.** Two paired passes per field reversed the
+**Fused scoring benchmark.** Benchmarks in this document use three
+acquisitions, labelled A, B and C. Two paired passes per field reversed the
 method order, with seven z planes, one CPU and 4 GiB per worker.
 Times below are means in seconds per field. Pixel time is included
 in Decode time. Each complete field includes loading, registration
@@ -139,21 +140,21 @@ these timers. The earlier single-pass warp option stayed off.
 
 | Input | Pixel sparse | Pixel fused | Decode sparse | Decode fused | Decode time saved |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0528 LOW, 12 fields with traces | 4.84 | 3.72 | 20.37 | 19.32 | 5.1% |
-| 0521, 8 fields without traces | 3.80 | 2.55 | 14.18 | 12.83 | 9.5% |
+| Dataset A, 12 fields with traces | 4.84 | 3.72 | 20.37 | 19.32 | 5.1% |
+| Dataset C, 8 fields without traces | 3.80 | 2.55 | 14.18 | 12.83 | 9.5% |
 
 Each scorer used its own pooled threshold refit at the 5% target.
 One-to-one matches required the same field, plane and barcode within
-one pixel. On 0528 both runs retained 4,865,446 calls. Two were unique
-to each scorer. On 0521 the sparse run retained 2,618,939 calls, of
-which the fused run retained 2,618,938 with no additions. Eleven matched
+one pixel. On dataset A both runs retained the same calls, except two
+unique to each scorer. On dataset C the fused run retained all but one
+of the sparse run's calls, with no additions. Eleven matched
 spots across the two datasets changed their centroids and areas, with
 a maximum shift of 0.293 pixels. Many stored distances and intensities
 differ in their low bits. Keep sparse scoring for exact reproducibility.
 
 With thresholds fitted on the opposite half of each acquisition, both
-scorers gave a misidentification estimate of 5.618% on 0528 and 5.222%
-on 0521, rounded to three decimals. This is a comparison of the two
+scorers gave the same misidentification estimate on each dataset,
+rounded to three decimals. This is a comparison of the two
 scorers under fixed calibration. Agreement alone cannot establish the
 biological accuracy of either result.
 
@@ -452,16 +453,16 @@ Decode stops with an error on incompatible inputs to keep the sampling rule
 consistent across planes. Rebuild the extension with
 `python setup.py build_ext --inplace --force` in the MERlin environment.
 
-The prototype was tested on 12 LOW fields, seven planes per field, one
+The prototype was tested on 12 fields of dataset A, seven planes per field, one
 CPU core and 4 GiB, using the 13-column compact output. Over 24 paired
 comparisons, complete Decode averaged 15.04 s with two passes and 14.68 s
-with one. With a fixed filter, one pass kept 4,855,168 calls compared with
-4,865,446 for two passes. Only 94.66% of two-pass calls matched a one-pass
+with one. With a fixed filter, one pass kept 0.21% fewer calls than two
+passes. Only 94.66% of two-pass calls matched a one-pass
 call with the same field, z plane and barcode ID within one pixel.
 Independent filter fits at a nominal 5% misidentification target produced
 3.15% more calls with one pass. When fitting on six fields and scoring
-the other six in both directions, estimated misidentification was 5.62%
-for two passes and 5.52% for one. These comparisons measure agreement
+the other six in both directions, estimated misidentification was 0.10
+percentage point lower for one pass than for two. These comparisons measure agreement
 and blank-based estimates on one acquisition.
 
 ### Decode speed across versions
@@ -891,14 +892,14 @@ jobs and the Preprocess completion check. The saved task is still
 loaded by Optimize and Decode, and their inputs include the upstream
 dependencies needed to process the images.
 
-The four-field workflow was checked on 12 LOW fields from 0528 and
-eight fields from 0521, using one CPU and 4 GiB per worker. LOW ran
-one standalone Preprocess group for its three QC fields. The 0521
-run needed none. Compared with earlier runs that scheduled every field,
-all 166,918,646 raw rows and 7,785,748 filtered calls matched exactly,
+The four-field workflow was checked on 12 fields of dataset A and
+eight fields of dataset C, using one CPU and 4 GiB per worker. Dataset A
+ran one standalone Preprocess group for its three QC fields. Dataset C
+needed none. Compared with earlier runs that scheduled every field,
+all raw rows and filtered calls matched exactly,
 including row order and values. The comparison reused the fitted
-Optimize calibration. LOW refit the pooled threshold and reproduced its
-six arrays and cutoff exactly. The 0521 check reused the reference
+Optimize calibration. Dataset A refit the pooled threshold and reproduced its
+six arrays and cutoff exactly. The dataset C check reused the reference
 threshold.
 
 ### Earlier comparison of process reuse
@@ -906,7 +907,7 @@ threshold.
 The following benchmark predates the four-field default and the
 removal of empty Preprocess jobs.
 
-On 12 paired 0528 LOW fields, a worker had one CPU and 4 GiB. Each group
+On 12 paired fields of dataset A, a worker had one CPU and 4 GiB. Each group
 ran both ways on the same worker, with the order reversed between groups.
 The following seconds per field include launching Python through exit,
 including all image reads, computation and output writes for each command.
@@ -919,11 +920,11 @@ including all image reads, computation and output writes for each command.
 | Filter05 | 6.79 | 4.33 |
 | **Summed worker time per field** | **52.24** | **41.80** |
 
-The four tasks used 20.0% less worker time in total. Two 0521 fields
+The four tasks used 20.0% less worker time in total. Two dataset C fields
 processed together showed a similar reduction. The test held Optimize
 calibration and the filtering threshold fixed. Independent threshold fits
 from each set of Decode tables reproduced the same histograms and cutoff
-within each acquisition. All 140,515,295 raw and 5,343,798 filtered rows
+within each acquisition. All raw and filtered rows
 matched exactly. Scheduling, queue time, calibration, threshold fitting
 and task-wide completion checks are excluded. Actual turnaround depends
 on available workers, storage and how evenly the groups finish.
@@ -951,22 +952,22 @@ Window centers can differ between channels that share a frame, so
 `search_window_px` keeps the per-channel search. The `register_3d` path
 and fluorescence image resampling are unchanged.
 
-On 14 paired MOP fields, registration fell from 28.09 to 12.39 seconds
+On 14 paired fields, registration fell from 28.09 to 12.39 seconds
 per FOV against `85a8dd3` with one CPU and 4 GiB per worker. Each field
 ran once per version on the same worker, alternating order across fields.
 These times include fiducial reads and output writes and exclude Python
 startup. Acquisitions with fewer shared frames can save less.
 
-| Dataset | FOVs | Previous s/FOV | Reuse s/FOV | Identical Filter05 rows |
-|---|---:|---:|---:|---:|
-| 0528 LOW | 12 | 27.98 | 12.37 | 4,865,446 |
-| 0521 | 2 | 28.80 | 12.52 | 478,352 |
+| Dataset | FOVs | Previous s/FOV | Reuse s/FOV |
+|---|---:|---:|---:|
+| A | 12 | 27.98 | 12.37 |
+| C | 2 | 28.80 | 12.52 |
 
 Each run used its own regenerated transformations and the same saved
 Optimize calibration for that dataset. Decode covered all seven z planes.
 Each version fitted its own pooled threshold at a nominal 5% misidentification
-target. All 312 transformation matrices, registration metrics, 140,515,295
-raw barcode records and 5,343,798 filtered records matched exactly, including
+target. All 312 transformation matrices, registration metrics, raw barcode
+records and filtered records matched exactly, including
 the saved row order and index. The three filtered QC images also matched.
 
 ### Depth registration
@@ -1531,13 +1532,13 @@ The updated path uses the same exact float32 bin lookup as Filter.
 
 | Acquisition | `39d59e4` | Updated without disk cache | Updated with disk cache | Extra storage |
 | --- | ---: | ---: | ---: | ---: |
-| LOW | 38.45 s | 32.89 s | 7.28 s | 1.15 GB |
-| HIGH | 35.66 s | 30.40 s | 7.08 s | 1.05 GB |
+| A | 38.45 s | 32.89 s | 7.28 s | 1.15 GB |
+| B | 35.66 s | 30.40 s | 7.08 s | 1.05 GB |
 
 In a separate replay through the Decode writer, Threshold and Filter,
-the extra files cost 5.8 s on LOW and 6.2 s on HIGH to write. The sum
-of the three stages fell from 132.8 to 103.7 s on LOW and from 124.0 to
-98.7 s on HIGH. The replay includes writing all decoded tables, filtered
+the extra files cost 5.8 s on A and 6.2 s on B to write. The sum
+of the three stages fell from 132.8 to 103.7 s on A and from 124.0 to
+98.7 s on B. The replay includes writing all decoded tables, filtered
 tables and sampled images. It excludes reconstructing the input planes,
 image processing, startup and verification. These are storage-dependent
 timings for those three stages. Shared storage load can change them.
@@ -1580,18 +1581,18 @@ reversing the order of the implementations for the second comparison.
 Each worker requested one core and 4 GiB. Shared storage and file cache
 state can affect these measurements.
 
-| Acquisition | Input rows | `cdd633b` | Updated | Peak RSS before → after |
-| --- | ---: | ---: | ---: | ---: |
-| LOW | 132,868,311 | 71.5 s | 27.7 s | 4,238 → 1,635 MiB |
-| HIGH | 120,360,580 | 64.0 s | 25.6 s | 3,911 → 1,549 MiB |
+| Acquisition | `cdd633b` | Updated | Peak RSS before → after |
+| --- | ---: | ---: | ---: |
+| A | 71.5 s | 27.7 s | 4,238 → 1,635 MiB |
+| B | 64.0 s | 25.6 s | 3,911 → 1,549 MiB |
 
-The original LOW task finished despite its reported peak exceeding the
+The original task for A finished despite its reported peak exceeding the
 requested memory. The bin edges, histograms and cutoffs matched exactly.
 Applying the 5% target and reopening the saved results reproduced all
-11,974,873 retained rows across both acquisitions, including row order
+retained rows of both acquisitions, including row order
 and all 37 columns. For larger runs, most fields may fall outside the
 sample. With saved bin edges, counting the same fields once took 27.0 s
-versus 46.0 s on LOW and 25.5 s versus 39.3 s on HIGH.
+versus 46.0 s on A and 25.5 s versus 39.3 s on B.
 
 **Applying the pooled cutoff.** With `filter_backend` set to its default
 of `auto`, `AdaptiveFilterBarcodes` reads standard numeric PyTables records
@@ -1629,10 +1630,10 @@ exclude worker startup and output verification.
 
 | Acquisition | `5847494` | Updated | Time saved | Peak RSS before → after |
 | --- | ---: | ---: | ---: | ---: |
-| LOW | 42.6 s | 28.5 s | 33.0% | 3,096 → 1,105 MiB |
-| HIGH | 45.8 s | 32.1 s | 30.0% | 2,919 → 1,161 MiB |
+| A | 42.6 s | 28.5 s | 33.0% | 3,096 → 1,105 MiB |
+| B | 45.8 s | 32.1 s | 30.0% | 2,919 → 1,161 MiB |
 
-Every run reproduced the 11,974,873 retained rows across both acquisitions,
+Every run reproduced all retained rows of both acquisitions,
 including row order, index and all 37 columns. Indexed queries returned
 the same rows. The six filtered images matched pixel for pixel.
 
@@ -1725,21 +1726,21 @@ columns include a single full read through the MERlin reader.
 
 | Decode source | Fields | Copy | Reference | Copy + read | Reference + read |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0528 LOW, 37 columns and threshold cache | 12 | 22.53 | 10.21 | 23.20 | 21.99 |
-| 0528 LOW, packed, 37 columns | 12 | 17.98 | 6.10 | 18.63 | 14.19 |
-| 0521, 15 columns and threshold cache | 8 | 4.46 | 1.84 | 4.63 | 3.26 |
+| A, 37 columns and threshold cache | 12 | 22.53 | 10.21 | 23.20 | 21.99 |
+| A, packed, 37 columns | 12 | 17.98 | 6.10 | 18.63 | 14.19 |
+| C, 15 columns and threshold cache | 8 | 4.46 | 1.84 | 4.63 | 3.26 |
 
 For each source the copied and reference outputs matched the corresponding
-saved result exactly. The 0528 checks covered 4,865,446 calls and three
+saved result exactly. The checks on A included three
 preview images. The earlier packed source had a different plane order
 and index from the newer standard run. Matching by field, plane and
-component gave identical values in every column. The 0521 check covered
-2,920,302 calls with previews disabled. Filter output alone fell from
-572.8 to 16.6 MB on standard 0528 and from 92.3 to 4.3 MB on 0521.
+component gave identical values in every column. The check on C had
+previews disabled. Filter output alone fell from
+572.8 to 16.6 MB on standard A and from 92.3 to 4.3 MB on C.
 
 Storage conditions matter. Without explicit preloading, filtering and
 one full read took 39.34 s copied and 38.33 s by reference on standard
-0528. On 0521 the corresponding times were 5.47 s and 6.92 s. Reading
+A. On C the corresponding times were 5.47 s and 6.92 s. Reading
 the full source repeatedly can outweigh the initial filtering savings.
 
 ## Molecule deduplication
@@ -1899,6 +1900,8 @@ duplicates across tiles and z are removed globally.
   before every stage, so editing the repository mid-run cannot change a run in
   progress. Every stage writes a receipt with output hashes, which lets a rerun
   skip finished work safely.
-- **Validated profile only**: the registration and sampling steps were checked
-  for one acquisition geometry. Other geometries are rejected until they are
-  validated, rather than run on unchecked assumptions.
+- **Measured geometry**: pixel size, frame size, FOV list and depth range are
+  read from the metadata and the fiducial schedule at the start of a run, not
+  assumed. The run stops if frames are not square, FOVs are not numbered
+  0..n-1, or FOVs and rounds do not share one depth schedule. The anchor FOV,
+  which fixes the global frame, is a required setting.

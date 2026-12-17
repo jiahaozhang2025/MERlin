@@ -79,7 +79,7 @@ def restrict_model(model,moving):
     lo=flat.min(0);hi=flat.max(0)
     subset={}
     for f,entry in model['models'].items():
-        bounds=sampling.source_bounds(model,int(f),(0.,151.))
+        bounds=sampling.source_bounds(model,int(f),(0.,sampling.G.z_um[1]+1.))
         if np.all(bounds[1]>=lo) and np.all(bounds[0]<=hi):subset[f]=entry
     return dict(model,models=subset)
 

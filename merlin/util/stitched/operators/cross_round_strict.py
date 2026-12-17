@@ -17,7 +17,8 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 
-MPP = .1493
+import acquisition
+MPP = acquisition.current().mpp
 SEAM_REGIONS = []  # Explicit full-field reference seam boxes supplied by runner.
 AFFINE = [[0,0,0], [1,0,0], [0,1,0], [0,0,1]]
 QUADRATIC = AFFINE + [[2,0,0], [0,2,0], [0,0,2], [1,1,0], [1,0,1], [0,1,1]]
@@ -259,9 +260,9 @@ def assess(reference, moving, pairs, model, reference_fovs, *, minimum=12):
     for fov in sorted(np.unique(reference_fovs)):
         chosen = reference_fovs[pairs[:,0]] == fov
         out['source_fovs'][str(fov)] = stats(residual[chosen],minimum)
-    for low in range(0,150,25):
-        selected = (rr[:,2]>=low)&(rr[:,2]<low+25)
-        out['depth_bins'].append(dict(z_range_um=[low,low+25], **stats(residual[selected],minimum)))
+    for low, high in acquisition.depth_bins():
+        selected = (rr[:,2]>=low)&(rr[:,2]<high)
+        out['depth_bins'].append(dict(z_range_um=[low,high], **stats(residual[selected],minimum)))
     center = .5*(np.min(reference[:,:2],axis=0)+np.max(reference[:,:2],axis=0))
     for xside in (0,1):
         for yside in (0,1):

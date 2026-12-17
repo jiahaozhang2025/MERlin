@@ -6,12 +6,16 @@
       "analysis_name": "StitchedInitialize",
       "parameters": {
         "configuration": {
-          "profile": "40x_150z_52fov",
+          "anchor_fov": 20,
           "codebook_index": 0,
+          "partition_seed": 0,
+          "analysis_seed": 0,
+          "mask_first_plane_um": 1.0,
+          "mask_plane_step_um": 1.0,
           "metadata_dir": "/absolute/path/frozen_metadata",
           "raw_root": "/absolute/path/raw_sample",
-          "review_decision": "/absolute/path/alignment_decision.json",
-          "mask_archive": "/absolute/path/mask_archive"
+          "mask_archive": "/absolute/path/mask_archive",
+          "review_decision": "/absolute/path/alignment_decision.json"
         },
         "memory_mb": 8192,
         "minutes": 30
@@ -197,7 +201,7 @@
         ],
         "memory_mb": 24576,
         "minutes": 2880,
-        "workers": 52
+        "workers": 32
       }
     },
     {
@@ -384,4 +388,4 @@
       }
     }
   ]
-}
+}

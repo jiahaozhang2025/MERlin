@@ -7,14 +7,15 @@ import argparse,hashlib,itertools,json,time
 from pathlib import Path
 import numpy as np
 import tifffile
+import acquisition
 import full_geometry
 import global_quadratic as gq
 import fit_graph as fg
 import fit_z0 as z0
 
 
-def connected(fovs,edges,anchor=13):
-    seen={anchor}
+def connected(fovs,edges,anchor=None):
+    seen={acquisition.current().anchor_fov if anchor is None else anchor}
     while True:
         updated=seen|{f for a,b in edges if a in seen or b in seen for f in (a,b)}
         if updated==seen:return sorted(seen)
@@ -23,18 +24,21 @@ def connected(fovs,edges,anchor=13):
 
 def configure_round(inventory,round_id):
     full_geometry.configure(inventory)
-    # Search re-centering for the validated profile's first-field
-    # discontinuity. Refined volume ties estimate the final transform.
-    correction={0:np.array([-43.,-80.,0.]),1:np.array([-43.,-80.,0.])} if round_id==0 else {}
+    # Optional search re-centering (configuration search_offsets_um, per round
+    # and FOV) for stage jumps that positions.csv does not record. Refined
+    # volume ties still estimate the final transform.
+    from stitched_config import CONFIG
+    offsets=CONFIG.get('search_offsets_um',{}).get(str(round_id),{})
+    correction={int(f):np.array(v,float) for f,v in offsets.items()}
     origins={f:fg.seed_origin(f)+correction.get(f,np.zeros(3)) for f in inventory['source_fovs']}
     # Express initialization in the existing stage-origin interface.
-    anchor=np.array(inventory['positions'][13])
+    anchor=np.array(inventory['positions'][acquisition.current().anchor_fov])
     fg.STAGES={f:tuple(anchor-origins[f][:2]) for f in origins}
-    width=2048*.1493
+    width=acquisition.current().width_um
     edges=[]
     for a,b in itertools.combinations(inventory['source_fovs'],2):
         overlap=width-np.abs(origins[a][:2]-origins[b][:2])
-        # Include meaningful side overlaps and changed first-field overlaps;
+        # Include meaningful side overlaps, including re-centred ones;
         # exclude tiny nominal corner contacts from the fitting graph.
         if np.min(overlap)>0 and np.prod(overlap)>=8000:edges.append((a,b))
     fg.CFG=dict(fg.CFG,search_xy_um=16.)
@@ -113,7 +117,7 @@ def main():
     model.update(round_id=args.round,sources=sources,measured_fovs=component,unsupported_fovs=sorted(set(inventory['source_fovs'])-set(component)),
         initial_origin_corrections_xyz_um=correction,proposed_edges=[list(e) for e in proposed],
         candidate_policy='Original >=500ADU plus original localized PSF detector',
-        validation_design='Graph-wide exclusion of all heldout feature IDs on every proposed overlap before fitting. Initial round0first-field coarse shift uses independentZ0 cross-round image evidence; volumetric holdouts never initialize or fit the model.',
+        validation_design='Graph-wide exclusion of all heldout feature IDs on every proposed overlap before fitting. Configured search offsets only re-centre the initial coarse search; volumetric holdouts never initialize or fit the model.',
         scope='Measured3Dcomponent only; unsupported fields have NO inferred transform; not accepted for full decoding')
     np.savez_compressed(out/'matches.npz',**archive)
     (out/'model.json').write_text(json.dumps(model,indent=2))

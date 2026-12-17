@@ -2,6 +2,7 @@
 import numpy as np
 import global_quadratic as legacy
 import fit_graph as fg
+import acquisition
 
 basis=legacy.basis
 FEATURE_NAMES=legacy.FEATURE_NAMES
@@ -46,14 +47,15 @@ def assess(clouds,edges,model,archive,cfg):
             reasons.extend(f'{a}-{b} '+r for r in fg.gate_metrics(metric,split,minimum,cfg,split=='heldout'))
         evidence.append(record)
     width=cfg['image_width_pixels']*cfg['microns_per_pixel']
-    grid=np.stack(np.meshgrid(np.linspace(0,width,17),np.linspace(0,width,17),np.linspace(0,150,5),indexing='ij'),axis=-1).reshape(-1,3)
+    depth=acquisition.current().z_um[1]
+    grid=np.stack(np.meshgrid(np.linspace(0,width,17),np.linspace(0,width,17),np.linspace(0,depth,5),indexing='ij'),axis=-1).reshape(-1,3)
     geometries={}
     for f in map(int,model['models']):
         j=jacobian(grid,f,model);det=np.linalg.det(j);sv=np.linalg.svd(j,compute_uv=False);contraction=np.linalg.svd(j-np.eye(3),compute_uv=False)[:,0]
         error=float(np.max(np.linalg.norm(inverse_global(apply_global(grid,f,model),f,model)-grid,axis=1)))
         passed=det.min()>.95 and det.max()<1.05 and sv.min()>.97 and sv.max()<1.03 and contraction.max()<.05 and error<1e-5
         geometries[str(f)]=dict(determinant_min=float(det.min()),determinant_max=float(det.max()),singular_value_min=float(sv.min()),singular_value_max=float(sv.max()),
-            displacement_jacobian_norm_max=float(contraction.max()),inverse_error_max_um=error,passed=bool(passed),sample_grid='17x17XY,5Z over full camera0..150um')
+            displacement_jacobian_norm_max=float(contraction.max()),inverse_error_max_um=error,passed=bool(passed),sample_grid='17x17XY,5Z over full camera0..%gum'%depth)
         if not passed:reasons.append(f'FOV{f} camera-wide Jacobian or inverse gate failed')
     if not model['optimization']['success']:reasons.append('Optimizer did not converge')
     return dict(status='EXPLORATORY_ALIGNMENT_PASS' if not reasons else 'FAIL',reasons=reasons,edges=evidence,camera_grid_jacobians=geometries,

@@ -10,7 +10,7 @@ def run(root,config):
     from scipy import sparse
     import plotly.graph_objects as go
     from plotly.offline import get_plotlyjs
-    root=Path(root);out=root/'basic_analysis'
+    root=Path(root);out=root/'basic_analysis';seed=int(config.get('analysis_seed',0))
     if (out/'complete.json').exists():return
     out.mkdir(exist_ok=False)
     exports=root/'partition_sjoin_v2/exports';centers=root/'partition_sjoin_v2/cell_coordinates_v3/feature_metadata.csv'
@@ -25,10 +25,10 @@ def run(root,config):
     if a.n_obs<3 or a.n_vars<3:raise ValueError('Too few cells or genes for clustering')
     a.layers['counts']=a.X.copy();sc.pp.normalize_total(a,target_sum=1e4);sc.pp.log1p(a);a.raw=a.copy()
     c=a.copy();sc.pp.scale(c,max_value=10);pcs=min(30,c.n_vars-1,c.n_obs-1)
-    sc.tl.pca(c,n_comps=pcs,svd_solver='arpack',random_state=718)
-    sc.pp.neighbors(c,n_neighbors=min(20,c.n_obs-1),n_pcs=pcs,random_state=718)
-    sc.tl.leiden(c,resolution=1,key_added='leiden',random_state=718,flavor='igraph',n_iterations=2,directed=False)
-    sc.tl.umap(c,min_dist=.1,random_state=718)
+    sc.tl.pca(c,n_comps=pcs,svd_solver='arpack',random_state=seed)
+    sc.pp.neighbors(c,n_neighbors=min(20,c.n_obs-1),n_pcs=pcs,random_state=seed)
+    sc.tl.leiden(c,resolution=1,key_added='leiden',random_state=seed,flavor='igraph',n_iterations=2,directed=False)
+    sc.tl.umap(c,min_dist=.1,random_state=seed)
     a.obs['leiden']=c.obs.leiden.copy()
     for k in ['X_pca','X_umap']:a.obsm[k]=c.obsm[k].copy()
     for k in ['connectivities','distances']:a.obsp[k]=c.obsp[k].copy()
@@ -39,7 +39,7 @@ def run(root,config):
     sc.pl.umap(a,color='leiden',show=False);plt.savefig(out/'umap_clusters.png',dpi=180,bbox_inches='tight');plt.close('all')
     sc.tl.rank_genes_groups(a,'leiden',method='wilcoxon',use_raw=True)
     sc.get.rank_genes_groups_df(a,group=None).to_csv(out/'cluster_markers.csv',index=False)
-    u=a.copy();sc.tl.umap(u,n_components=3,min_dist=.1,random_state=718);a.obsm['X_umap3d']=u.obsm['X_umap'].copy()
+    u=a.copy();sc.tl.umap(u,n_components=3,min_dist=.1,random_state=seed);a.obsm['X_umap3d']=u.obsm['X_umap'].copy()
     palette=a.uns['leiden_colors'];labels=a.obs.leiden.astype(str).to_numpy();traces=[];spatial=[]
     columns=['stitched_center_x_um','stitched_center_y_um','stitched_center_z_um'];xyz=a.obs[columns].to_numpy()
     valid=a.obs.stitched_center_supported.to_numpy()&np.isfinite(xyz).all(1)
@@ -74,11 +74,11 @@ def run(root,config):
     code("fig,ax=plt.subplots(figsize=(8,7))\nvalid=adata.obs.stitched_center_supported.astype(bool)\nfor cluster,color in zip(adata.obs.leiden.cat.categories,adata.uns['leiden_colors']):\n    rows=adata.obs.loc[valid & (adata.obs.leiden==cluster)]\n    ax.scatter(rows.stitched_center_x_um,rows.stitched_center_y_um,s=1,c=color,label=cluster,rasterized=True)\nax.set(xlabel='Stitched X (um)',ylabel='Stitched Y (um)',aspect='equal')\nax.legend(markerscale=5,bbox_to_anchor=(1,1),title='Leiden')\nplt.show()\nprint('Flagged centers:',int(adata.obs.center_mapping_review_needed.sum()))\ndisplay(FileLink('interactive_tissue3d.html'),FileLink('interactive_umap3d.html'))")
     markdown('## Gene exploration\nChoose a measured coding gene. UMAP expression uses log-normalized values; raw counts remain in `layers["counts"]`.')
     code("gene=adata.var_names[0]  # replace with a measured gene\nsc.pl.umap(adata,color=gene,use_raw=True)\ncounts=np.asarray(adata.layers['counts'].sum(axis=0)).ravel()\ndisplay(pd.Series(counts,index=adata.var_names,name='raw_counts').sort_values(ascending=False).head(20))")
-    markdown('External TS2 comparisons require a supplied reference and matching gene names. They are not inferred from these cells. See the parent workflow quality reports for acquired support, registration limitations and the actual post-deduplication blank estimate.')
+    markdown('External reference comparisons require a supplied reference and matching gene names. They are not inferred from these cells. See the parent workflow quality reports for acquired support, registration limitations and the actual post-deduplication blank estimate.')
     for i,cell in enumerate(cells):cell['id']='stitched-%02d'%i
     nb=dict(nbformat=4,nbformat_minor=5,metadata={'kernelspec':{'display_name':'Python3','language':'python','name':'python3'}},cells=cells)
     (out/'basic_analysis.ipynb').write_text(json.dumps(nb,indent=2))
     (out/'complete.json').write_text(json.dumps(dict(status='COMPLETE',all_cells=len(matrix),qc_cells=a.n_obs,genes=a.n_vars,
-        clusters=len(a.obs.leiden.cat.categories),spatial_cells=int(valid.sum()),seed=718,
+        clusters=len(a.obs.leiden.cat.categories),spatial_cells=int(valid.sum()),seed=seed,
         limitations=['Exploratory clusters, not biological cell types. Existing segmentation offsets and coordinate-review flags remain.'],
         output_sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir() if p.is_file()}),indent=2))

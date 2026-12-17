@@ -2,6 +2,7 @@
 import hashlib,json
 from pathlib import Path
 import numpy as np
+import acquisition
 import global_quadratic as gq
 
 root=Path(__file__).resolve().parent.parent
@@ -11,6 +12,11 @@ reference=json.loads((root/'registration_core_v2/round0/model.json').read_text()
 with np.load(root/'registration_core_v2/round0/stitched_cloud_owned.npz',allow_pickle=False) as d:
     cloud={k:d[k] for k in ['xyz_um','native_xyz_um','source_fov','source_index','within_round_heldout']}
 jobs={(r,f):[] for r in inventory['rounds'] for f in inventory['source_fovs']}
+G=acquisition.current()
+BINS=acquisition.depth_bins(6)   # six equal depth bins over the fiducial stack
+Z_LOW,Z_HIGH=5.,G.z_um[1]-5.     # keep windows 5 um away from the stack ends
+def target_z(zbin):return BINS[zbin][0]+.4*(BINS[zbin][1]-BINS[zbin][0])
+HALF_BIN=(BINS[0][1]-BINS[0][0])/2
 sources={}
 def bind(path):sources[str(path)]=hashlib.sha256(path.read_bytes()).hexdigest()
 bind(root/'inventory.json');bind(root/'registration_core_v2/round0/stitched_cloud_owned.npz')
@@ -27,17 +33,17 @@ for r in inventory['rounds']:
             ends=split['boundaries_um']
             for zbin in range(6):
                 for side in ['lower','upper']:
-                    bounds=np.stack([lo.copy(),hi.copy()]);bounds[:,2]=[25*zbin,25*(zbin+1)]
+                    bounds=np.stack([lo.copy(),hi.copy()]);bounds[:,2]=BINS[zbin]
                     if side=='lower':bounds[1,axis]=ends[0]
                     else:bounds[0,axis]=ends[1]
-                    target=bounds.mean(0);target[2]=10+25*zbin
+                    target=bounds.mean(0);target[2]=target_z(zbin)
                     eligible=np.flatnonzero(np.all((native>=bounds[0])&(native<bounds[1]),axis=1)
-                        &(native[:,2]>=5)&(native[:,2]<=145))
+                        &(native[:,2]>=Z_LOW)&(native[:,2]<=Z_HIGH))
                     rec=dict(kind='within',id=f'within_r{r}_{a}_{b}_z{zbin}_{side}',round=r,
                         source_fovs=[a,b],z_bin=zbin,side=side,nominal_native_xyz_um=target.tolist(),
                         native_region_fov=a,native_region_bounds_xyz_um=bounds.tolist())
                     if len(eligible):
-                        distance=np.linalg.norm((native[eligible]-target)/[50,50,12.5],axis=1)
+                        distance=np.linalg.norm((native[eligible]-target)/[50,50,HALF_BIN],axis=1)
                         chosen=int(eligible[np.argmin(distance)])
                         rec.update(selection_status='SELECTED',native_center_xyz_um=native[chosen].tolist(),
                             center_xyz_um=gq.apply_global(native[chosen],a,model).tolist(),
@@ -48,15 +54,15 @@ for f in inventory['source_fovs']:
     for zbin in range(6):
         used=set()
         for quadrant,fraction in enumerate((1/3,2/3)):
-            target=np.array([2047*.1493*fraction]*2+[10+25*zbin])
+            target=np.array([G.last_px*G.mpp*fraction]*2+[target_z(zbin)])
             eligible=np.flatnonzero((cloud['source_fov']==f)&cloud['within_round_heldout']
-                &(cloud['native_xyz_um'][:,2]>=25*zbin)&(cloud['native_xyz_um'][:,2]<25*(zbin+1))
-                &(cloud['native_xyz_um'][:,2]>=5)&(cloud['native_xyz_um'][:,2]<=145))
+                &(cloud['native_xyz_um'][:,2]>=BINS[zbin][0])&(cloud['native_xyz_um'][:,2]<BINS[zbin][1])
+                &(cloud['native_xyz_um'][:,2]>=Z_LOW)&(cloud['native_xyz_um'][:,2]<=Z_HIGH))
             eligible=np.array([i for i in eligible if int(i) not in used],int)
             rec=dict(kind='cross',id=f'cross_fov{f}_z{zbin}_q{quadrant}',reference_source_fov=f,
                 z_bin=zbin,spatial_target=quadrant,nominal_native_xyz_um=target.tolist())
             if len(eligible):
-                distance=np.linalg.norm((cloud['native_xyz_um'][eligible]-target)/[100,100,12.5],axis=1)
+                distance=np.linalg.norm((cloud['native_xyz_um'][eligible]-target)/[100,100,HALF_BIN],axis=1)
                 selected=int(eligible[np.argmin(distance)]);used.add(selected)
                 rec.update(selection_status='SELECTED',center_xyz_um=cloud['xyz_um'][selected].tolist(),
                     reference_source_index=int(cloud['source_index'][selected]),inherited_within_heldout=True,
@@ -68,8 +74,8 @@ manifest=[]
 for (r,f),windows in jobs.items():
     path=out/f'round{r}_fov{f}.json'
     payload=dict(round=r,fov=f,windows=windows,
-        window_shape_zyx=[17,129,129],spacing_zyx_um=[.5,.1493,.1493],
-        selection='Heldout central features; fixed six25um depth bins and two XY targets/sides. Nearest eligible feature to predetermined target; no image residual or intensity ranking.',
+        window_shape_zyx=[17,129,129],spacing_zyx_um=[.5,G.mpp,G.mpp],
+        selection='Heldout central features; six equal depth bins and two XY targets/sides. Nearest eligible feature to predetermined target; no image residual or intensity ranking.',
         caveats='Feature-centered raw validation preferentially samples detectable beads; missing/sparse cells are reported. Cross-round central reference features inherit within-round holdout exclusion.')
     path.write_text(json.dumps(payload,indent=2)+'\n')
     manifest.append(dict(task_index=len(manifest),round=r,fov=f,definition=str(path),sha256=hashlib.sha256(path.read_bytes()).hexdigest(),windows=len(windows)))

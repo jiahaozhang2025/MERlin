@@ -64,7 +64,7 @@ def fit_streaming_threshold(chunks,codebook,canonical):
   target_met=bool(np.isfinite(rate) and rate<=.05+1e-12),histogram_count_conservation_passed=True,
   histogram_scope='All completed output tiles and reference depths treated as one stitched field; global maximum intensity, unchanged canonical bins/counts/solver.')
 
-def deduplicate_identity(frame,z_positions,canonical_function,mpp=.1493):
+def deduplicate_identity(frame,z_positions,canonical_function,mpp):
  """Call the unmodified canonical operator across ALL tiles for one identity.
 
  Translate global microns into one common pixel lattice for distance checks;

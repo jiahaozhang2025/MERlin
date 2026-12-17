@@ -28,7 +28,7 @@ class _Task:
 
     def _execute(self, fragment=None):
         workflow.execute(self._root(), self.parameters['stage'], fragment,
-                         self.parameters.get('workers', 52))
+                         self.parameters.get('workers', 1))
 
 
 class StitchedInitialize(_Task, analysistask.AnalysisTask):
@@ -53,17 +53,17 @@ class StitchedFragments(_Task, analysistask.ParallelAnalysisTask):
         config=workflow.configuration(self.dataSet, self._initial().parameters)
         stage=self.parameters['stage']
         if stage in ('extract','qa'):
-            return len(config['rounds'])*52
+            return len(config['rounds'])*config['fov_count']
         if stage in ('within','pool','cross'):
             return len(config['rounds'])
         if stage=='calibration_images':
             return 62
         if stage=='decode':
-            return int(self.parameters.get('workers',52))
+            return int(self.parameters['workers'])
         if stage=='deduplicate':
             return config['codeword_count']
         if stage in ('partition_geometry','partition_join'):
-            return 52
+            return config['fov_count']
         raise ValueError('Unknown parallel stitched stage: '+stage)
 
     def _run_analysis(self, fragmentIndex):
