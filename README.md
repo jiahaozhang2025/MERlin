@@ -18,8 +18,22 @@ The project lineage is:
 3. Aaron Halpern's `gpu_decoding` branch at commit
    [`15ce55f`](https://github.com/aaronhalpern/MERlin/commit/15ce55f919eed7e986c7a9c79eb59ef41f39e1c8)
    — the baseline for this fork.
-4. [jiahaozhang2025/MERlin](https://github.com/jiahaozhang2025/MERlin) — this
-   repository, containing the subsequent adaptations.
+4. [jiahaozhang2025/MERlin](https://github.com/jiahaozhang2025/MERlin) — Jiahao
+   Zhang's fork, containing the subsequent adaptations described in
+   [CHANGES.md](CHANGES.md) and [DETAILED_WALKTHROUGH.md](DETAILED_WALKTHROUGH.md).
+5. [KANG-BIOINFO/MERlin](https://github.com/KANG-BIOINFO/MERlin) — this
+   repository, Kang Jin's fork of Jiahao Zhang's `main` at commit
+   [`1fa3b69`](https://github.com/jiahaozhang2025/MERlin/commit/1fa3b69)
+   (2026-11-18), for liver perturbation MERFISH and multiplexed protein imaging.
+
+Branches in this repository:
+
+- `main` — kept identical to Jiahao Zhang's `main`; updated by syncing with
+  that repository, not by direct commits.
+- `kang-fixes` — small general bug fixes intended to be offered back to
+  Jiahao Zhang's repository as pull requests.
+- `kang-protein-features` — development branch for new functions; includes
+  `kang-fixes`.
 
 ## What MERlin does
 
@@ -56,8 +70,9 @@ install system-level dependencies such as `rtree` and PyTables as appropriate
 for the platform, then install the core package:
 
 ```bash
-git clone https://github.com/jiahaozhang2025/MERlin.git
+git clone https://github.com/KANG-BIOINFO/MERlin.git
 cd MERlin
+git checkout kang-protein-features
 python -m pip install -e .
 ```
 
